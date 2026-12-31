@@ -37,7 +37,10 @@ jobs:
           brew install --cask zsturman/tap/files-and-backups
           app="/Applications/FilesBackups.app"
           spctl --assess --type execute --verbose=2 "$app"
-          open "$app"; sleep 20
+          # A person answers the "downloaded from the Internet" question on first launch. Nobody can
+          # here, so after Gatekeeper has accepted the app, remove the mark that causes the question.
+          xattr -dr com.apple.quarantine "$app"
+          open "$app" & sleep 25
           pgrep -fl "$app/Contents/MacOS/"
           ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i "FilesBackups" && exit 1 || true
           (screencapture -x screen.png & sleep 10; kill %1 2>/dev/null) || true
