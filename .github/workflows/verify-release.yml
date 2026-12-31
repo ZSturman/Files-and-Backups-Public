@@ -9,7 +9,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15, macos-15-intel]
+        os: [macos-15, macos-15-intel, macos-26]
+    timeout-minutes: 15
     runs-on: ${{ matrix.os }}
     steps:
       - name: Download, check and launch
@@ -39,8 +40,8 @@ jobs:
           open "$app"; sleep 20
           pgrep -fl "$app/Contents/MacOS/"
           ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i "FilesBackups" && exit 1 || true
-          screencapture -x screen.png || true
-          osascript -e 'quit app "FilesBackups"' || true
+          (screencapture -x screen.png & sleep 10; kill %1 2>/dev/null) || true
+          pkill -f "$app/Contents/MacOS/" || true
           brew uninstall --cask files-and-backups
       - uses: actions/upload-artifact@v4
         if: always()
