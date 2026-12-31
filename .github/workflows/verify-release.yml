@@ -31,6 +31,8 @@ jobs:
       - name: Install with Homebrew and launch
         run: |
           set -euo pipefail
+          brew tap zsturman/tap
+          brew trust --tap zsturman/tap || true
           brew install --cask zsturman/tap/files-and-backups
           app="/Applications/FilesBackups.app"
           spctl --assess --type execute --verbose=2 "$app"

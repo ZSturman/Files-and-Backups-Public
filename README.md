@@ -20,7 +20,7 @@ The screenshots show made-up files on a test server.
 - **Mac:** download `FilesBackups-<version>-mac.zip` from
   [Releases](https://github.com/ZSturman/Files-and-Backups-Public/releases/latest), unzip it, and move **FilesBackups** to
   Applications. It is signed and notarized by Apple. Or use Homebrew:
-  `brew install --cask zsturman/tap/files-and-backups`
+  `brew trust --tap zsturman/tap && brew install --cask zsturman/tap/files-and-backups`
 - **iPhone and iPad:** see the [project page](https://zacharysturman.com/projects/files-backups) for App Store
   availability. You can also build it yourself (below).
 
