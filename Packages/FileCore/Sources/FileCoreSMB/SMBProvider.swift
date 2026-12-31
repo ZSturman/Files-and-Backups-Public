@@ -73,7 +73,7 @@ public final class SMBProvider: ByteStorageProvider, @unchecked Sendable {
             capacity: .supported,
             resumableUpload: .supported,
             bestVerification: .sha256Readback,
-            backgroundTransfers: .unsupported("SMB transfers pause when iOS suspends the app and continue when it reopens"),
+            backgroundTransfers: .transfersByApp(pausedReason: "SMB transfers pause when iOS suspends the app and continue when it reopens"),
             versionedBackups: .unsupported("an SMB share stores files; it is not a versioned backup service")
         )
     }
@@ -116,6 +116,9 @@ public final class SMBProvider: ByteStorageProvider, @unchecked Sendable {
         } catch {
             let mapped = SMBProvider.map(error, path: .root, connecting: true)
             guard case .authenticationFailed = mapped else { throw mapped }
+            guard await TCPProbe.answersSMB(host: url.host ?? configuration.host, port: configuration.port ?? 445, timeout: min(configuration.timeout, 5)) else {
+                throw FileCoreError.unreachable("the server is not ready for file sharing yet")
+            }
             let shares = try? await SMBProvider.listShares(
                 host: configuration.host, port: configuration.port, username: configuration.username,
                 domain: configuration.domain, password: configuration.password
@@ -127,7 +130,10 @@ public final class SMBProvider: ByteStorageProvider, @unchecked Sendable {
             if configuration.requireEncryption {
                 throw FileCoreError.unsupported("SMB3 encryption was required but the share refused an encrypted session")
             }
-            throw FileCoreError.permissionDenied("this user cannot open the share \"\(share)\"")
+            // The user name and password work. The server may have finished starting only just now.
+            guard (try? await manager.connectShare(name: share, encrypted: false)) != nil else {
+                throw FileCoreError.permissionDenied("this user cannot open the share \"\(share)\"")
+            }
         }
         lock.withLock { self.manager = manager }
         if !configuration.root.isRoot {
@@ -164,7 +170,7 @@ public final class SMBProvider: ByteStorageProvider, @unchecked Sendable {
         do {
             entries = try await manager.contentsOfDirectory(atPath: sharePath(directory))
         } catch {
-            throw SMBProvider.map(error, path: directory)
+            throw await failure(error, path: directory, manager)
         }
         return entries.compactMap { entry -> RemoteItem? in
             guard let name = entry[.nameKey] as? String, name != ".", name != "..",
@@ -180,7 +186,7 @@ public final class SMBProvider: ByteStorageProvider, @unchecked Sendable {
             let attributes = try await manager.attributesOfItem(atPath: sharePath(path))
             return SMBProvider.item(path, attributes)
         } catch {
-            let mapped = SMBProvider.map(error, path: path)
+            let mapped = await failure(error, path: path, manager)
             if case .notFound = mapped { return nil }
             throw mapped
         }
@@ -197,7 +203,7 @@ public final class SMBProvider: ByteStorageProvider, @unchecked Sendable {
         do {
             try await manager.createDirectory(atPath: sharePath(path))
         } catch {
-            throw SMBProvider.map(error, path: path)
+            throw await failure(error, path: path, manager)
         }
     }
 
@@ -209,7 +215,7 @@ public final class SMBProvider: ByteStorageProvider, @unchecked Sendable {
         do {
             try await manager.moveItem(atPath: sharePath(source), toPath: sharePath(destination))
         } catch {
-            let mapped = SMBProvider.map(error, path: source)
+            let mapped = await failure(error, path: source, manager)
             if case .alreadyExists = mapped { throw FileCoreError.alreadyExists(destination) }
             throw mapped
         }
@@ -237,7 +243,7 @@ public final class SMBProvider: ByteStorageProvider, @unchecked Sendable {
         } catch let error as FileCoreError {
             throw error
         } catch {
-            throw SMBProvider.map(error, path: node.path)
+            throw await failure(error, path: node.path, manager)
         }
     }
 
@@ -260,7 +266,7 @@ public final class SMBProvider: ByteStorageProvider, @unchecked Sendable {
                 return true
             }
         } catch {
-            throw SMBProvider.map(error, path: path)
+            throw await failure(error, path: path, manager)
         }
     }
 
@@ -271,7 +277,7 @@ public final class SMBProvider: ByteStorageProvider, @unchecked Sendable {
             let range = UInt64(offset)..<UInt64(offset + Int64(length))
             return try await manager.contents(atPath: sharePath(path), range: range, progress: nil)
         } catch {
-            throw SMBProvider.map(error, path: path)
+            throw await failure(error, path: path, manager)
         }
     }
 
@@ -286,11 +292,26 @@ public final class SMBProvider: ByteStorageProvider, @unchecked Sendable {
                 try await manager.append(data: data, toPath: sharePath(path), offset: offset, progress: nil)
             }
         } catch {
-            throw SMBProvider.map(error, path: path)
+            throw await failure(error, path: path, manager)
         }
     }
 
     // MARK: Errors
+
+    /// Classifies a failed operation. libsmb2 reports a connection that died (server restarted, network
+    /// gone) as a generic -1, which reads as EPERM; a real refusal is EACCES. So a generic error counts
+    /// as "permission denied" only if the server still answers; otherwise the transfer retries and resumes.
+    private func failure(_ error: any Error, path: RemotePath, _ manager: SMB2Manager) async -> FileCoreError {
+        if SMBProvider.isGeneric(error) {
+            do { try await manager.echo() } catch { return .unreachable("the connection to the server was lost") }
+        }
+        return SMBProvider.map(error, path: path)
+    }
+
+    static func isGeneric(_ error: any Error) -> Bool {
+        let error = error as NSError
+        return error.domain == NSPOSIXErrorDomain && error.code == Int(EPERM)
+    }
 
     static func map(_ error: any Error, path: RemotePath, connecting: Bool = false) -> FileCoreError {
         if let error = error as? FileCoreError { return error }

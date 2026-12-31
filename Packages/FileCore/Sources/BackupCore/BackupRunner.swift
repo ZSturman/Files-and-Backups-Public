@@ -12,7 +12,7 @@ public final class BackupRunner: @unchecked Sendable {
     public var calendar = Calendar.current
     public var heartbeatInterval: TimeInterval = 15
     private let statusStore: StatusStore
-    private let logger: AgentLogger
+    let logger: AgentLogger
 
     public init(paths: AgentPaths, configuration: AgentConfiguration) {
         self.paths = paths
@@ -70,12 +70,13 @@ public final class BackupRunner: @unchecked Sendable {
                     await weeklyCheckIfDue(job)
                 }
             case .waitForDestination:
-                if status.state != .blocked {
+                if status.state != .blocked || status.isWaiting {
                     status.state = .blocked
                     status.message = "Waiting for the backup destination to be connected."
                 }
                 statusStore.save(status)
             case .wait:
+                status.endWaiting()
                 statusStore.save(status)
             }
         }
@@ -195,6 +196,23 @@ public final class BackupRunner: @unchecked Sendable {
             await reporter.finish(runID: reportRunID, succeeded: status.state == .succeeded, snapshotID: status.snapshotID,
                                   totals: status.progress, message: status.message)
         }
+        // Size rule after the run is reported: a cleanup problem never fails
+        // or delays the backup itself.
+        if status.state == .succeeded, let limit = await effectiveSizeLimit(job, reporter: reporter) {
+            do {
+                if let result = try await enforceSizeLimit(job, limit: limit) {
+                    status.lastRetentionAt = now()
+                    status.lastRetentionMessage = result.message
+                    statusStore.save(status)
+                }
+            } catch {
+                status.lastRetentionAt = now()
+                status.lastRetentionMessage = "Size-limit cleanup did not finish: " + redact(error.localizedDescription, sourcePath: job.sourcePath)
+                statusStore.save(status)
+                logger.log("job \(job.id): size-limit cleanup failed")
+            }
+        }
+        if status.state == .succeeded, let reporter { await processRemovalRequests(job, reporter: reporter) }
         if let failure { throw failure }
         return status
     }
@@ -261,6 +279,19 @@ public final class BackupRunner: @unchecked Sendable {
         case .homeServices:
             throw BackupError.unsupported("Home Services backup destinations need the Home Services v1 backup contract, which is not published yet")
         }
+    }
+
+    /// Looks at the destination during a run, keeping "the disk is not there"
+    /// apart from "the host did not answer just now".
+    func probeDestination(_ job: BackupJobConfiguration) -> DestinationWatch.Probe {
+        if case .sftpRepository(let user, let host, _, let mountPoint, let expected) = job.destination {
+            do {
+                return try RemoteVolume.uuid(user: user, host: host, mountPoint: mountPoint) == expected ? .present : .missing
+            } catch {
+                return .unreachable
+            }
+        }
+        return (try? validateDestination(job)) == nil ? .missing : .present
     }
 
     func resolvePassword(_ job: BackupJobConfiguration) throws -> String {
@@ -378,10 +409,11 @@ public final class BackupRunner: @unchecked Sendable {
         heartbeat.schedule(deadline: .now() + heartbeatInterval, repeating: heartbeatInterval)
         var beats = 0
         let remote: Bool = { if case .sftpRepository = job.destination { return true } else { return false } }()
+        var watch = DestinationWatch()
         heartbeat.setEventHandler { [self] in
             beats += 1
             // Remote checks cost an SSH round trip: check every 4th beat.
-            if guardVolume, !remote || beats % 4 == 0, (try? validateDestination(job)) == nil {
+            if guardVolume, !remote || beats % 4 == 0, watch.isLost(after: probeDestination(job)) {
                 shared.update { $0.message = "The backup destination disappeared during the run." }
                 shared.volumeLost = true
                 process.interrupt()
@@ -493,6 +525,24 @@ public final class BackupRunner: @unchecked Sendable {
         defer { lock.release() }
         _ = try await runCapturing(try ResticCommand.restore(snapshotID: snapshotID, target: target, include: include), job: job)
         logger.log("job \(job.id): restored snapshot \(snapshotID.prefix(8)) into a new folder")
+    }
+}
+
+/// Decides when a running backup has lost its destination. A missing or
+/// different disk ends the run at once. One failed connection does not: restic
+/// rides out short network losses itself, so only repeated failures count.
+struct DestinationWatch {
+    enum Probe { case present, missing, unreachable }
+    static let unreachableLimit = 3
+    private var unreachable = 0
+
+    mutating func isLost(after probe: Probe) -> Bool {
+        switch probe {
+        case .present: unreachable = 0
+        case .missing: return true
+        case .unreachable: unreachable += 1
+        }
+        return unreachable >= Self.unreachableLimit
     }
 }
 

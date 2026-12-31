@@ -15,6 +15,8 @@ public final class HomeServicesProvider: StorageProvider, @unchecked Sendable {
     struct ServerCapabilities: Sendable {
         var browse = false, download = false, createDirectory = false, move = false
         var trash = false, capacity = false, uploads = false, snapshots = false
+        /// Contract 1.7: per-area usage and owner-set Files/Backups allocations.
+        var usage = false, allocations = false, seriesRemoval = false
         /// Contract 1.1 added `GET storage/files/entry`.
         var entryRoute = false
         var reasons: [String: String] = [:]
@@ -36,7 +38,8 @@ public final class HomeServicesProvider: StorageProvider, @unchecked Sendable {
     public private(set) var serverID: String?
 
     public init(baseURL: URL, token: String, root: RemotePath = .root, session: URLSession = .shared) throws {
-        guard baseURL.scheme?.lowercased() == "https" else {
+        // Plain http only for a server on this same device, where the token never crosses a network.
+        guard baseURL.scheme?.lowercased() == "https" || (baseURL.scheme?.lowercased() == "http" && ["127.0.0.1", "::1", "[::1]", "localhost"].contains(baseURL.host?.lowercased() ?? "")) else {
             throw FileCoreError.invalidConfiguration("Home Services requires an https:// URL")
         }
         self.baseURL = baseURL
@@ -57,7 +60,7 @@ public final class HomeServicesProvider: StorageProvider, @unchecked Sendable {
             permanentDelete: .unsupported(server.reasons["permanent_delete"] ?? "deletes move items to the managed Trash"),
             restorableTrash: support(server.trash, "managed_trash"), capacity: support(server.capacity, "capacity"),
             resumableUpload: support(server.uploads, "resumable_upload"), bestVerification: .serverSHA256,
-            backgroundTransfers: .unsupported("transfers currently run while the app is open"),
+            backgroundTransfers: .transfersByApp(pausedReason: "transfers currently run while the app is open"),
             versionedBackups: support(server.snapshots, "snapshots")
         )
     }
@@ -119,6 +122,13 @@ public final class HomeServicesProvider: StorageProvider, @unchecked Sendable {
         case (409, "destination_exists"): return .alreadyExists(path)
         case (409, "checksum_mismatch"): return .verificationFailed("the server's SHA-256 did not match the source; nothing was published")
         case (409, "offset_mismatch"): return .protocolError("upload offset changed on the server (expected \(error.details["expected_offset"] ?? "?"))")
+        case (507, "allocation_exceeded"):
+            let area = error.details["allocation"] == "backups" ? "Backups" : "Files"
+            let limit = Int64(error.details["limit_bytes"] ?? "").map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "its limit"
+            return .allocationExceeded("The \(area) space on this location is full (\(limit)). Delete something or raise the \(area) limit in Manage Storage.")
+        case (409, "allocation_exceeds_available"):
+            let most = Int64(error.details["allocatable_bytes"] ?? "").map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "the space available"
+            return .invalidConfiguration("Files and Backups together can use at most \(most) on this disk")
         case (507, _), (413, "size_exceeded"): return .insufficientSpace
         case (503, "volume_unavailable"): return .unreachable("Home Services storage is unavailable (\(error.details["state"] ?? "unknown")); the disk may be disconnected")
         case (500..<600, _): return .protocolError(error.message)
@@ -196,6 +206,9 @@ public final class HomeServicesProvider: StorageProvider, @unchecked Sendable {
         _ = state("storage", "permanent_delete")
         parsed.uploads = state("transfers", "resumable_upload")
         parsed.snapshots = state("backups", "snapshots")
+        parsed.usage = minor >= 7 && state("storage", "usage")
+        parsed.allocations = minor >= 7 && state("storage", "allocations")
+        parsed.seriesRemoval = minor >= 7 && state("backups", "series_removal")
         parsed.entryRoute = minor >= 1
         lock.withLock {
             server = parsed
@@ -280,6 +293,50 @@ public final class HomeServicesProvider: StorageProvider, @unchecked Sendable {
         guard let total = (object["total_bytes"] as? NSNumber)?.int64Value,
               let available = ((object["available_for_uploads_bytes"] ?? object["free_bytes"]) as? NSNumber)?.int64Value else { return nil }
         return StorageCapacity(totalBytes: total, availableBytes: available)
+    }
+
+    /// True once `connect()` found contract 1.7 usage reporting.
+    public var reportsUsage: Bool { lock.withLock { server.usage } }
+    public var supportsAllocations: Bool { lock.withLock { server.allocations } }
+
+    /// Per-area usage (contract 1.7). Older servers report capacity only.
+    public func usage() async throws -> StorageUsage? {
+        guard lock.withLock({ server.usage }) else { return try await capacity().map(StorageUsage.init(capacity:)) }
+        let (data, _) = try await call(.root) { try await request("GET", "storage/usage") }
+        return Self.parseUsage(try object(data))
+    }
+
+    /// Sets the Files and Backups limits (nil removes a limit). Needs the
+    /// `storage:allocate` scope; returns the usage that results.
+    public func setAllocations(filesBytes: Int64?, backupsBytes: Int64?) async throws -> StorageUsage? {
+        guard lock.withLock({ server.allocations }) else {
+            throw FileCoreError.unsupported(lock.withLock { server.reasons["allocations"] } ?? "storage limits need Home Services 0.5 (contract 1.7)")
+        }
+        let body: [String: Any] = ["files_limit_bytes": filesBytes.map { NSNumber(value: $0) } ?? NSNull(),
+                                   "backups_limit_bytes": backupsBytes.map { NSNumber(value: $0) } ?? NSNull()]
+        try await call(.root) { _ = try await request("PUT", "storage/allocations", json: body) }
+        return try await usage()
+    }
+
+    public static func parseUsage(_ object: [String: Any]) -> StorageUsage? {
+        func int(_ value: Any?) -> Int64? { (value as? NSNumber)?.int64Value }
+        guard let total = int(object["total_bytes"]), let free = int(object["free_bytes"]) else { return nil }
+        func category(_ entry: [String: Any]) -> StorageUsage.Category? {
+            guard let id = entry["id"] as? String else { return nil }
+            return StorageUsage.Category(
+                id: id, name: entry["name"] as? String ?? id, owner: entry["owner"] as? String,
+                usedBytes: int(entry["used_bytes"]), limitBytes: int(entry["limit_bytes"]),
+                policy: StorageUsage.Policy(rawValue: entry["policy"] as? String ?? "") ?? .unknown,
+                detail: entry["detail"] as? String, parts: (entry["parts"] as? [[String: Any]] ?? []).compactMap(category))
+        }
+        func allocation(_ key: String) -> StorageUsage.Allocation? {
+            guard let entry = (object["allocations"] as? [String: Any])?[key] as? [String: Any] else { return nil }
+            return StorageUsage.Allocation(limitBytes: int(entry["limit_bytes"]), usedBytes: int(entry["used_bytes"]),
+                                           policy: StorageUsage.Policy(rawValue: entry["policy"] as? String ?? "") ?? .unknown)
+        }
+        return StorageUsage(totalBytes: total, freeBytes: free, measuredAt: date(object["measured_at"]),
+                            categories: (object["categories"] as? [[String: Any]] ?? []).compactMap(category),
+                            files: allocation("files"), backups: allocation("backups"), allocatableBytes: int(object["allocatable_bytes"]))
     }
 
     public func read(_ path: RemotePath, offset: Int64, length: Int) async throws -> Data {
@@ -399,6 +456,33 @@ public final class HomeServicesProvider: StorageProvider, @unchecked Sendable {
         }
     }
 
+    // MARK: Backup series (contract 1.7)
+
+    public var supportsSeriesRemoval: Bool { lock.withLock { server.seriesRemoval } }
+
+    /// Every backup series on the server with its age, size, writer, and
+    /// whether the owner may remove it (only retired or empty series).
+    public func backupSeries() async throws -> [BackupSeries] {
+        guard lock.withLock({ server.seriesRemoval }) else { throw FileCoreError.unsupported("reviewing old backups needs Home Services 0.5 (contract 1.7)") }
+        let (data, _) = try await call(.root) { try await request("GET", "backups/series") }
+        return (try object(data)["series"] as? [[String: Any]] ?? []).compactMap(BackupSeries.init(json:))
+    }
+
+    /// Asks the repository's writer to remove a retired or empty series.
+    /// Returns the request (a server job, or a request the Mac companion
+    /// carries out after its next backup).
+    public func requestRemoval(of series: BackupSeries) async throws -> BackupSeries.Pending {
+        guard Self.isSessionID(series.id) else { throw FileCoreError.invalidPath(series.id) }
+        let (data, _) = try await call(.root) {
+            try await request("POST", "backups/series/\(series.id)/removal", json: ["confirm_snapshot_count": series.snapshotCount],
+                              headers: ["Idempotency-Key": "app-removal-\(UUID().uuidString.lowercased())"])
+        }
+        guard let entry = try object(data)["request"] as? [String: Any], let pending = BackupSeries.Pending(json: entry) else {
+            throw FileCoreError.protocolError("missing removal request")
+        }
+        return pending
+    }
+
     // MARK: Managed Trash
 
     /// Trash items inside this connection's root.
@@ -484,10 +568,15 @@ public final class HomeServicesProvider: StorageProvider, @unchecked Sendable {
         let groups = try object(data)["groups"] as? [[String: Any]] ?? []
         return groups.map { group in
             let protection = group["protection"] as? [String: Any] ?? [:]
+            let contents = protection["contents"] as? [String: Any]
             return BackupProtectionGroup(
                 host: group["hostname"] as? String ?? "", paths: group["paths"] as? [String] ?? [], tags: group["tags"] as? [String] ?? [],
                 state: protection["state"] as? String ?? "unknown", lastSuccess: Self.date(protection["last_success_at"]),
-                snapshotCount: (group["snapshot_count"] as? NSNumber)?.intValue ?? 0
+                snapshotCount: (group["snapshot_count"] as? NSNumber)?.intValue ?? 0,
+                sourceID: group["source_id"] as? String, snapshotID: protection["snapshot_id"] as? String,
+                contentsBytes: (contents?["bytes"] as? NSNumber)?.int64Value, empty: protection["empty"] as? Bool ?? false,
+                retiredReason: (group["retired"] as? [String: Any]).map { $0["reason"] as? String ?? "retired" },
+                repository: group["repository"] as? String
             )
         }
     }
@@ -499,6 +588,73 @@ public struct BackupSnapshotSummary: Identifiable, Hashable, Sendable {
     public var source: String
     public var host: String
     public var paths: [String] = []
+}
+
+/// One (repository, host, paths, tags) backup history on a Home Services server.
+public struct BackupSeries: Identifiable, Hashable, Sendable {
+    public struct Pending: Hashable, Sendable {
+        public var id: String
+        /// "job" (Home Services removes it) or "writer_request" (the Mac companion does).
+        public var kind: String
+        public var state: String
+
+        init?(json: [String: Any]) {
+            guard let id = json["id"] as? String else { return nil }
+            self.id = id
+            kind = json["kind"] as? String ?? "job"
+            state = json["state"] as? String ?? "waiting"
+        }
+    }
+
+    public var id: String
+    /// "primary" (the Pi's repository) or "companion" (the Mac's).
+    public var repository: String
+    public var host: String
+    public var paths: [String]
+    public var tags: [String]
+    public var snapshotCount: Int
+    public var oldest: Date?
+    public var newest: Date?
+    public var newestFiles: Int?
+    public var newestBytes: Int64?
+    public var retiredReason: String?
+    public var sourceID: String?
+    public var removable: Bool
+    public var removalReason: String
+    public var writer: String
+    public var pending: Pending?
+
+    init?(json: [String: Any]) {
+        guard let id = json["id"] as? String else { return nil }
+        self.id = id
+        repository = json["repository"] as? String ?? "primary"
+        host = json["hostname"] as? String ?? ""
+        paths = json["paths"] as? [String] ?? []
+        tags = json["tags"] as? [String] ?? []
+        snapshotCount = (json["snapshot_count"] as? NSNumber)?.intValue ?? 0
+        oldest = HomeServicesProvider.date(json["oldest_at"])
+        newest = HomeServicesProvider.date(json["newest_at"])
+        let contents = json["newest_contents"] as? [String: Any]
+        newestFiles = (contents?["files"] as? NSNumber)?.intValue
+        newestBytes = (contents?["bytes"] as? NSNumber)?.int64Value
+        retiredReason = (json["retired"] as? [String: Any]).map { $0["reason"] as? String ?? "retired" }
+        sourceID = json["source_id"] as? String
+        let removal = json["removal"] as? [String: Any] ?? [:]
+        removable = removal["state"] as? String == "available"
+        removalReason = removal["reason"] as? String ?? ""
+        writer = removal["writer"] as? String ?? "home-services"
+        pending = (json["pending_removal"] as? [String: Any]).flatMap(Pending.init(json:))
+    }
+
+    public var isEmpty: Bool { newestFiles == 0 }
+    public var isOld: Bool { retiredReason != nil || isEmpty }
+
+    public var displayName: String {
+        let folder = paths.first.map { ($0 as NSString).lastPathComponent } ?? tags.joined(separator: ", ")
+        return host.isEmpty ? folder : "\(host) · \(folder)"
+    }
+
+    public var repositoryName: String { repository == "companion" ? "Mac backup repository" : "Pi backup repository" }
 }
 
 public struct TrashItem: Identifiable, Hashable, Sendable {
@@ -554,6 +710,16 @@ public struct BackupProtectionGroup: Hashable, Sendable {
     public var state: String
     public var lastSuccess: Date?
     public var snapshotCount: Int
+    public var sourceID: String? = nil
+    public var snapshotID: String? = nil
+    /// Size of the newest snapshot's contents (before deduplication).
+    public var contentsBytes: Int64? = nil
+    /// The newest snapshot holds no files: it "succeeds" but protects nothing.
+    public var empty = false
+    /// Set when the operator marked the series retired (nothing writes it).
+    public var retiredReason: String? = nil
+    /// Which recovery repository holds it ("primary", "companion"), when reported.
+    public var repository: String? = nil
 }
 
 extension HomeServicesProvider.APIError: LocalizedError {

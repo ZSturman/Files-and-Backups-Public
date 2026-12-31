@@ -10,6 +10,9 @@
 	<true/>
 	<key>com.apple.security.files.bookmarks.app-scope</key>
 	<true/>
+	<!-- Downloads from a location are saved to ~/Downloads by default. -->
+	<key>com.apple.security.files.downloads.read-write</key>
+	<true/>
 	<!-- Read-only view of the standalone backup companion's status. -->
 	<key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
 	<array>
@@ -18,6 +21,7 @@
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)com.zacharysturman.filesbackups</string>
+		<string>$(AppIdentifierPrefix)com.zacharysturman.connected-apps</string>
 	</array>
 </dict>
 </plist>

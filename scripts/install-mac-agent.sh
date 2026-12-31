@@ -20,6 +20,15 @@ install -m 755 .build/release/fbbackup-agent "$BIN_DIR/fbbackup-agent.new"
 mv -f "$BIN_DIR/fbbackup-agent.new" "$BIN_DIR/fbbackup-agent"
 echo "Installed $BIN_DIR/fbbackup-agent"
 
+LABEL=com.zacharysturman.filesbackups.agent
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 if [[ "${1:-}" == "--launchd" ]]; then
   "$BIN_DIR/fbbackup-agent" install-launchagent
+elif [[ -z "${FILES_BACKUPS_HOME:-}" && -f "$PLIST" ]] && launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+  # macOS ties a loaded job to the old binary's signature and refuses to start
+  # the new one until the job is registered again. Its settings are unchanged.
+  launchctl bootout "gui/$(id -u)/$LABEL" || true
+  sleep 2
+  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  echo "Registered the scheduled job again"
 fi

@@ -10,6 +10,7 @@ struct BackupsView: View {
     @State private var configuredJobs: [BackupJobConfiguration] = []
     @State private var companionReadable = false
     @State private var protection: [UUID: Result<[BackupProtectionGroup], String>] = [:]
+    @State private var showingPhoneBackup = false
 
     var body: some View {
         NavigationStack {
@@ -17,14 +18,22 @@ struct BackupsView: View {
                 #if os(macOS)
                 macCompanionSection
                 #endif
+                #if os(iOS)
+                Section("This \(UIDevice.current.model)") {
+                    Button { showingPhoneBackup = true } label: { PhoneBackupRow() }.buttonStyle(.plain)
+                }
+                #endif
                 homeServicesSection
                 Section("What counts as protection") {
-                    Text("Only a successful snapshot from a versioned backup (the Mac companion or a Home Services backup API) protects a source. Uploading files to a share is storage. Pi test snapshots do not establish Mac protection.")
+                    Text("Only a successful snapshot from a versioned backup (the Mac companion or a Home Services backup API) protects a source. Uploading files to a share is storage.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Backups")
+            #if os(iOS)
+            .sheet(isPresented: $showingPhoneBackup) { PhoneBackupView() }
+            #endif
             .task { await refresh() }
             .refreshable { await refresh() }
         }
@@ -36,9 +45,11 @@ struct BackupsView: View {
             if !companionReadable || configuredJobs.isEmpty {
                 Label("This Mac is unprotected by Files & Backups", systemImage: "exclamationmark.shield")
                     .foregroundStyle(.orange)
-                Text("Install the standalone companion and add a job; see README “Mac backup companion”. It runs on its own schedule (daily 02:00 plus catch-up) without this app or Home Services.")
+                Text("Versioned Mac backups need the separate, free backup companion. It runs on its own schedule (daily, with catch-up) without this app or Home Services.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                Link("How to set up the backup companion", destination: AppLinks.companion)
+                    .font(.footnote)
             }
             ForEach(configuredJobs) { job in
                 let status = statuses.first { $0.jobID == job.id }?.normalized(now: Date()) ?? JobStatus(jobID: job.id, jobName: job.name)
@@ -46,10 +57,14 @@ struct BackupsView: View {
                     HStack {
                         Text(job.name).font(.headline)
                         Spacer()
-                        Text(status.state.rawValue.capitalized).font(.caption)
+                        Text(job.enabled ? status.state.rawValue.capitalized : "Disabled").font(.caption)
+                    }
+                    if !job.enabled {
+                        Text("Not scheduled. Its snapshots stay in the repository until you remove them under Review Backups.")
+                            .font(.caption).foregroundStyle(.orange)
                     }
                     Text(job.destination.summary).font(.caption).foregroundStyle(.secondary)
-                    protectionLabel(status.protection)
+                    protectionLabel(status.protection, scheduled: job.enabled)
                     if status.state == .running, let percent = status.progress?.percentDone {
                         ProgressView(value: percent) { Text("Backing up…").font(.caption) }
                     }
@@ -64,6 +79,10 @@ struct BackupsView: View {
                     }
                     if let message = status.message {
                         Text(message).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let cleaned = status.lastRetentionAt, let note = status.lastRetentionMessage {
+                        Label("\(cleaned.formatted(date: .abbreviated, time: .shortened)): \(note)", systemImage: "scissors")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -88,13 +107,21 @@ struct BackupsView: View {
                 case .failure(let message):
                     Label("\(server.name): \(message)", systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
                 case .success(let groups):
-                    ForEach(groups, id: \.self) { group in
+                    ForEach(groups.filter { !$0.retired && !$0.empty }, id: \.self) { group in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(group.tags.isEmpty ? group.paths.joined(separator: ", ") : group.tags.joined(separator: ", "))
-                                .font(.headline)
-                            Text("\(group.host) · \(group.paths.joined(separator: ", "))").font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            Text(group.displayName).font(.headline)
+                            Text("\(group.snapshotCount) snapshot\(group.snapshotCount == 1 ? "" : "s")\(group.contentsBytes.map { " · newest holds \(Format.bytes($0))" } ?? "")")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             serverProtectionLabel(group)
                         }
+                    }
+                    let old = groups.filter { $0.retired || $0.empty }
+                    NavigationLink {
+                        OldBackupsView(connection: server)
+                    } label: {
+                        Label(old.isEmpty ? "Review Backups on \(server.name)" : "Review \(old.count) Old Backup\(old.count == 1 ? "" : "s") on \(server.name)",
+                              systemImage: old.isEmpty ? "list.bullet.rectangle" : "archivebox")
+                            .foregroundStyle(old.isEmpty ? Color.primary : Color.orange)
                     }
                     NavigationLink("Browse snapshots on \(server.name)") { SnapshotListView(connection: server) }
                 }
@@ -115,9 +142,12 @@ struct BackupsView: View {
         }
     }
 
+    /// A disabled job is not expected to run, so its age is shown plainly, not as overdue.
     @ViewBuilder
-    private func protectionLabel(_ protection: ProtectionStatus) -> some View {
+    private func protectionLabel(_ protection: ProtectionStatus, scheduled: Bool) -> some View {
         switch protection {
+        case .current(let date) where !scheduled, .overdue(let date, _) where !scheduled:
+            Label("Last snapshot \(date.formatted(date: .abbreviated, time: .shortened))", systemImage: "archivebox").foregroundStyle(.secondary)
         case .unprotected:
             Label("Unprotected — no successful snapshot yet", systemImage: "xmark.shield").foregroundStyle(.red)
         case .current(let date):

@@ -43,6 +43,15 @@ public enum ResticCommand {
         ["forget", "--dry-run", "--json", "--tag", "job-\(job.id)", "--group-by", "host,tags,paths"] + policy.arguments
     }
 
+    /// Total size of the repository's stored (deduplicated, compressed) data.
+    public static let rawDataStats = ["stats", "--mode", "raw-data", "--json"]
+
+    /// Removes the listed snapshots only (never a policy, never `--prune`).
+    public static func forget(_ ids: [String]) throws -> [String] {
+        ["forget"] + (try ids.map(validateSnapshotID))
+    }
+
+    public static let prune = ["prune"]
     public static let initialize = ["init"]
     public static let catConfig = ["cat", "config"]
 }

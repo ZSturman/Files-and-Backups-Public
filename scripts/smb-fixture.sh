@@ -39,7 +39,7 @@ case "${1:-}" in
     if [[ ! -f "$STATE_DIR/password" ]]; then
       (umask 077; openssl rand -hex 16 > "$STATE_DIR/password")
     fi
-    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    docker rm -fv "$NAME" >/dev/null 2>&1 || true
     docker run -d --name "$NAME" \
       -p "$BIND:$PORT:445" \
       -e NAME="$SHARE" -e USER="$SMB_USER" -e PASS="$(cat "$STATE_DIR/password")" -e RW=true \
@@ -63,7 +63,7 @@ case "${1:-}" in
     docker exec "$NAME" sh -c 'cd /shared && find . -type f -exec sha256sum {} + | sort -k2'
     ;;
   stop)
-    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    docker rm -fv "$NAME" >/dev/null 2>&1 || true
     rm -rf "$STATE_DIR"
     ;;
   *)

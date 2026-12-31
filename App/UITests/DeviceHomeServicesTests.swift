@@ -5,6 +5,8 @@ import XCTest
 /// upload, browse, preview (download), rename, move, Trash and restore, and
 /// the Backups tab's protection and snapshot browsing.
 final class DeviceHomeServicesTests: XCTestCase {
+    override func setUp() { startInPortraitOnPhone() }
+
     private var env: [String: String] { ProcessInfo.processInfo.environment }
 
     private func capture(_ app: XCUIApplication, _ name: String) {
@@ -39,6 +41,7 @@ final class DeviceHomeServicesTests: XCTestCase {
         // Add Storage → Test Connection → capability summary → Save.
         XCTAssertTrue(app.buttons["addStorageEmpty"].waitForExistence(timeout: 10))
         app.buttons["addStorageEmpty"].tap()
+        chooseManualSetup(app)
         reveal(app.buttons["testConnection"], in: app).tap()
         XCTAssertTrue(waitRevealing(app.staticTexts["Connected"], in: app, timeout: 40), "connected")
         XCTAssertTrue(waitRevealing(app.staticTexts["Restorable Trash"], in: app, timeout: 10))
@@ -117,7 +120,7 @@ final class DeviceHomeServicesTests: XCTestCase {
         capture(app, "hs-after-restore")
 
         // Backups tab: server-side protection and snapshot browsing.
-        tab(app, "Backups").tap()
+        openTab(app, "Backups")
         let browse = app.buttons.containing(NSPredicate(format: "label BEGINSWITH 'Browse snapshots'")).firstMatch
         XCTAssertTrue(waitRevealing(browse, in: app, timeout: 30), "snapshot browser link")
         capture(app, "hs-backups")

@@ -5,6 +5,7 @@ import XCTest
 final class ReportingStub: URLProtocol {
     nonisolated(unsafe) static var requests: [(String, String, [String: Any])] = []
     nonisolated(unsafe) static var failEverything = false
+    nonisolated(unsafe) static var removalRequests: [[String: Any]] = []
     static let lock = NSLock()
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -28,6 +29,8 @@ final class ReportingStub: URLProtocol {
             status = 201; response = ["id": "src_test"]
         } else if path.hasSuffix("/runs") {
             status = 201; response = ["id": "run_test", "state": "running"]
+        } else if path.hasSuffix("/removal-requests") {
+            response = ["requests": Self.removalRequests]
         } else {
             response = ["id": "run_test"]
         }
@@ -50,9 +53,38 @@ final class ReportingTests: XCTestCase {
         try FileManager.default.createDirectory(at: temp.appendingPathComponent("repo"), withIntermediateDirectories: true)
         ReportingStub.requests = []
         ReportingStub.failEverything = false
+        ReportingStub.removalRequests = []
     }
 
     override func tearDownWithError() throws { if let temp { try? FileManager.default.removeItem(at: temp) } }
+
+    func testApprovedRemovalOfARetiredSeriesIsCarriedOutAndReported() async throws {
+        let (runner, job) = try makeRunner()
+        try await runner.initializeRepository(job)
+        // An older, disabled job wrote the same repository.
+        var retired = job
+        retired.id = "old"
+        retired.enabled = false
+        let oldRun = try await runner.run(retired, reason: .manual)
+        let oldSnapshot = try XCTUnwrap(oldRun.snapshotID)
+        let all = try await runner.snapshots(job, allSeries: true)
+        let oldID = try XCTUnwrap(all.first { $0.id.hasPrefix(oldSnapshot) || oldSnapshot.hasPrefix($0.shortID ?? "-") }?.id)
+        ReportingStub.removalRequests = [
+            ["id": "rmv_1", "tags": ["files-backups", "job-old"], "snapshot_ids": [oldID]],
+            ["id": "rmv_2", "tags": ["files-backups", "job-rep"], "snapshot_ids": [oldID]],
+        ]
+        ReportingStub.requests = []
+        _ = try await runner.run(job, reason: .manual)
+
+        let remaining = try await runner.snapshots(job, allSeries: true)
+        XCTAssertFalse(remaining.contains { $0.id == oldID }, "the approved snapshot is gone")
+        XCTAssertTrue(remaining.contains { $0.tags?.contains("job-rep") == true }, "the enabled job's history is untouched")
+        let results = ReportingStub.requests.filter { $0.1.hasSuffix("/result") }
+        let byID = Dictionary(uniqueKeysWithValues: results.map { ($0.1, $0.2) })
+        XCTAssertEqual(byID["/api/v1/backups/removal-requests/rmv_1/result"]?["removed"] as? [String], [oldID])
+        XCTAssertEqual(byID["/api/v1/backups/removal-requests/rmv_2/result"]?["state"] as? String, "failed",
+                       "a series an enabled job writes is never removed")
+    }
 
     private func makeRunner() throws -> (BackupRunner, BackupJobConfiguration) {
         let paths = AgentPaths(home: temp.appendingPathComponent("home"))
@@ -62,7 +94,7 @@ final class ReportingTests: XCTestCase {
         let job = BackupJobConfiguration(id: "rep", name: "Rep", sourcePath: temp.appendingPathComponent("src").path,
                                          destination: .localRepository(path: temp.appendingPathComponent("repo").path, volumeUUID: try VolumeIdentity.of(path: temp.path).uuid),
                                          password: .privateFile("p"))
-        let config = AgentConfiguration(jobs: [job], reporting: ReportingConfiguration(baseURL: "https://host.example.net:8443", tokenFile: "hs.token", jobs: ["rep"]))
+        let config = AgentConfiguration(jobs: [job], reporting: ReportingConfiguration(baseURL: "https://hs.example.ts.net:8443", tokenFile: "hs.token", jobs: ["rep"]))
         try paths.saveConfiguration(config)
         let runner = BackupRunner(paths: paths, configuration: config)
         let session = URLSessionConfiguration.ephemeral
@@ -77,7 +109,10 @@ final class ReportingTests: XCTestCase {
         let status = try await runner.run(job, reason: .scheduled)
         XCTAssertEqual(status.state, .succeeded)
         let calls = ReportingStub.requests.map { "\($0.0) \($0.1)" }
-        XCTAssertEqual(calls, ["POST /api/v1/backups/sources", "POST /api/v1/backups/sources/src_test/runs", "POST /api/v1/backups/runs/run_test/finish"])
+        // After the run is reported, the companion reads the Backups allocation
+        // (read-only); no limit is set, so nothing is removed.
+        XCTAssertEqual(calls, ["POST /api/v1/backups/sources", "POST /api/v1/backups/sources/src_test/runs", "POST /api/v1/backups/runs/run_test/finish",
+                               "GET /api/v1/backups/allocation", "GET /api/v1/backups/removal-requests"])
         let register = ReportingStub.requests[0].2
         XCTAssertEqual(register["repository"] as? String, "external:local/repo")
         XCTAssertEqual(register["tag"] as? String, "job-rep")

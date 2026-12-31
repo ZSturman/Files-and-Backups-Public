@@ -8,10 +8,10 @@ options:
 
 settings:
   base:
-    DEVELOPMENT_TEAM: YOURTEAMID
+    DEVELOPMENT_TEAM: MF8J7AY2X3
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1"
-    CURRENT_PROJECT_VERSION: "5"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "12"
     GENERATE_INFOPLIST_FILE: true
     CODE_SIGN_STYLE: Automatic
 
@@ -55,6 +55,7 @@ targets:
         ENABLE_PREVIEWS: true
         CODE_SIGN_ENTITLEMENTS: App/Entitlements/FilesBackups-iOS.entitlements
         "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": App/Entitlements/FilesBackups-macOS.entitlements
+        "ENABLE_HARDENED_RUNTIME[sdk=macosx*]": true
         "LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]": "$(inherited) @executable_path/../Frameworks"
     info:
       path: Generated/FilesBackups-Info.plist
@@ -76,10 +77,20 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSCameraUsageDescription: Scan a one-use Raspberry Pi connection invitation.
-        NSLocalNetworkUsageDescription: Files & Backups connects to file shares on your local network, such as a Mac, PC, NAS, or Raspberry Pi.
+        NSLocalNetworkUsageDescription: Files & Backups finds and connects to file shares on your local network, such as a Mac, PC, NAS, or Raspberry Pi.
+        NSPhotoLibraryUsageDescription: Phone Backup copies your photos and videos to the location you choose. Nothing is changed in your library.
         NSBonjourServices:
           - _smb._tcp
-        LSSupportsOpeningDocumentsInPlace: false
+          - _home-services._tcp
+          - _sftp-ssh._tcp
+          - _ssh._tcp
+          - _webdavs._tcp
+        # iOS/iPadOS 26+: user-started transfers continue in the background.
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.zacharysturman.filesbackups.transfers.*
+        # Downloads appear in Files › On My iPhone › Files & Backups.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
 
   FilesBackupsShare:
     type: app-extension

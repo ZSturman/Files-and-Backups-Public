@@ -18,7 +18,7 @@ case "${1:-}" in
   start)
     mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
     [[ -f "$STATE_DIR/password" ]] || (umask 077; openssl rand -hex 16 > "$STATE_DIR/password")
-    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    docker rm -fv "$NAME" >/dev/null 2>&1 || true
     docker run -d --name "$NAME" -p "127.0.0.1:$PORT:80" \
       -e AUTH_TYPE=Basic -e USERNAME="$USER_NAME" -e PASSWORD="$(cat "$STATE_DIR/password")" "$IMAGE" >/dev/null
     for _ in $(seq 1 30); do
@@ -28,6 +28,6 @@ case "${1:-}" in
     done
     echo "WebDAV fixture did not become ready" >&2; docker logs "$NAME" >&2; exit 1 ;;
   env) print_env ;;
-  stop) docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$STATE_DIR" ;;
+  stop) docker rm -fv "$NAME" >/dev/null 2>&1 || true; rm -rf "$STATE_DIR" ;;
   *) echo "usage: $0 start|env|stop" >&2; exit 2 ;;
 esac

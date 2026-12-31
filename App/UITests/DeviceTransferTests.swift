@@ -10,8 +10,52 @@ func tab(_ app: XCUIApplication, _ name: String) -> XCUIElement {
     return bar.exists ? bar : app.buttons[name].firstMatch
 }
 
+/// Taps a tab until it is selected: a first tap can be spent closing a row's
+/// open swipe actions.
+func openTab(_ app: XCUIApplication, _ name: String) {
+    for _ in 0..<3 {
+        let button = tab(app, name)
+        button.tap()
+        if button.waitForSelection(timeout: 2) { return }
+    }
+}
+
+extension XCUIElement {
+    func waitForSelection(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !isSelected, Date() < deadline { usleep(200_000) }
+        return isSelected
+    }
+}
+
 /// Swipes up until the element can be tapped (lazy Form rows on iPad).
 @discardableResult
+/// Add a Location opens a chooser; manual setup shows the form (prefilled in
+/// device tests through FB_UITEST_PREFILL).
+func chooseManualSetup(_ app: XCUIApplication) {
+    let manual = app.buttons["manual-smb"]
+    XCTAssertTrue(manual.waitForExistence(timeout: 10), "Add a Location chooser")
+    reveal(manual, in: app).tap()
+    // The chooser sheet is replaced by the form; wait for it before typing.
+    XCTAssertTrue(app.buttons["saveConnection"].waitForExistence(timeout: 15), "manual setup form")
+    waitForBannerToClear()
+}
+
+/// The flows are written for an iPhone held upright; a phone left in landscape
+/// shows fewer form rows and the sheets scroll differently. iPads keep their
+/// orientation (their tests pass in both).
+func startInPortraitOnPhone() {
+    if UIDevice.current.userInterfaceIdiom == .phone { XCUIDevice.shared.orientation = .portrait }
+}
+
+/// Waits (up to 15 s) for another app's notification banner to leave the top
+/// of the screen, where it covers navigation-bar buttons such as Save.
+func waitForBannerToClear() {
+    let banner = XCUIApplication(bundleIdentifier: "com.apple.springboard").descendants(matching: .any)["NotificationShortLookView"]
+    let deadline = Date().addingTimeInterval(15)
+    while banner.exists, Date() < deadline { sleep(1) }
+}
+
 func reveal(_ element: XCUIElement, in app: XCUIApplication, attempts: Int = 8) -> XCUIElement {
     for _ in 0..<attempts where !(element.exists && element.isHittable) {
         app.swipeUp()
@@ -42,6 +86,8 @@ func enter(_ field: XCUIElement, _ text: String) {
 }
 
 final class DeviceTransferTests: XCTestCase {
+    override func setUp() { startInPortraitOnPhone() }
+
     private var env: [String: String] { ProcessInfo.processInfo.environment }
 
     private func makeApp(state: String) -> XCUIApplication {
@@ -86,16 +132,16 @@ final class DeviceTransferTests: XCTestCase {
         app.launchArguments = ["-FBUITestIsolatedState"]
         app.launch()
         XCTAssertTrue(app.buttons["addStorageEmpty"].waitForExistence(timeout: 10))
-        tab(app, "Transfers").tap()
+        openTab(app, "Transfers")
         XCTAssertTrue(app.staticTexts["No Transfers"].waitForExistence(timeout: 5))
-        tab(app, "Backups").tap()
+        openTab(app, "Backups")
         XCTAssertTrue(app.staticTexts["What counts as protection"].waitForExistence(timeout: 5)
                       || app.staticTexts["WHAT COUNTS AS PROTECTION"].waitForExistence(timeout: 2))
         capture(app, "device-backups")
-        tab(app, "Settings").tap()
+        openTab(app, "Settings")
         XCTAssertTrue(app.switches.firstMatch.waitForExistence(timeout: 5))
         capture(app, "device-settings")
-        tab(app, "Files").tap()
+        openTab(app, "Locations")
         XCTAssertTrue(app.buttons["addStorageEmpty"].exists)
     }
 
@@ -117,6 +163,7 @@ final class DeviceTransferTests: XCTestCase {
         // Add Storage over Tailscale.
         XCTAssertTrue(app.buttons["addStorageEmpty"].waitForExistence(timeout: 10))
         app.buttons["addStorageEmpty"].tap()
+        chooseManualSetup(app)
         reveal(app.buttons["testConnection"], in: app).tap()
         XCTAssertTrue(waitRevealing(app.staticTexts["Connected"], in: app, timeout: 40), "capability summary")
         capture(app, "device-capabilities")
@@ -129,7 +176,7 @@ final class DeviceTransferTests: XCTestCase {
         XCTAssertTrue(app.buttons["browserAdd"].waitForExistence(timeout: 20))
         app.buttons["browserAdd"].tap()
         app.buttons["uploadFixture"].tap()
-        tab(app, "Transfers").tap()
+        openTab(app, "Transfers")
         XCTAssertTrue(app.staticTexts["Transferring"].waitForExistence(timeout: 60), "upload started")
         sleep(3)
         capture(app, "device-transferring")
@@ -141,14 +188,14 @@ final class DeviceTransferTests: XCTestCase {
         capture(app, "device-complete-after-background")
 
         // Phase 2: repeat upload (keep-both) and terminate mid-transfer.
-        tab(app, "Files").tap()
+        openTab(app, "Locations")
         if !app.buttons["browserAdd"].waitForExistence(timeout: 5) {
             app.buttons.containing(NSPredicate(format: "label CONTAINS 'Mac via Tailscale'")).firstMatch.tap()
         }
         XCTAssertTrue(app.buttons["browserAdd"].waitForExistence(timeout: 20))
         app.buttons["browserAdd"].tap()
         app.buttons["uploadFixture"].tap()
-        tab(app, "Transfers").tap()
+        openTab(app, "Transfers")
         XCTAssertTrue(app.staticTexts["Transferring"].waitForExistence(timeout: 60), "second upload started")
         sleep(4)
         app.terminate()
@@ -156,7 +203,7 @@ final class DeviceTransferTests: XCTestCase {
         app = makeApp(state: state)
         app.launch()
         _ = app.wait(for: .runningForeground, timeout: 10)
-        tab(app, "Transfers").tap()
+        openTab(app, "Transfers")
         XCTAssertTrue(waitForComplete(app, timeout: 600), "upload completes after relaunch")
         let completes = app.staticTexts.matching(identifier: "jobState").matching(NSPredicate(format: "label == 'Complete'"))
         let deadline = Date().addingTimeInterval(600)
@@ -164,7 +211,7 @@ final class DeviceTransferTests: XCTestCase {
         XCTAssertEqual(completes.count, 2, "both jobs complete")
         capture(app, "device-both-complete")
 
-        tab(app, "Files").tap()
+        openTab(app, "Locations")
         let destination = app.buttons.containing(NSPredicate(format: "label CONTAINS 'Mac via Tailscale'")).firstMatch
         if destination.waitForExistence(timeout: 5) { destination.tap() }
         XCTAssertTrue(app.buttons["item-FB Acceptance (2)"].waitForExistence(timeout: 20)

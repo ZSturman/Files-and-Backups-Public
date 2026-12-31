@@ -1,17 +1,9 @@
-// Home Page feed v1. Ship with ConnectedAppsCore.swift and ConnectedAppsUI.swift.
+// Home Page summary v1. Ship with ConnectedAppsCore.swift and ConnectedAppsUI.swift.
+// Summaries reach Home Page only through approved, encrypted Connected Apps grants.
 // Consumer copies have no dependency on another checkout.
-// Changes to the wire format must remain compatible with docs/INTEGRATIONS.md.
 import Foundation
-import Combine
 import CryptoKit
 import SwiftUI
-import AppIntents
-#if os(macOS)
-import AppKit
-#endif
-#if os(iOS)
-import UIKit
-#endif
 
 struct HomePageExportItem: Codable, Equatable {
     var id: String
@@ -40,34 +32,13 @@ private struct HomePageExportSnapshot: Codable {
     var items: [HomePageExportItem]
 }
 
-@MainActor final class HomePageExport: ObservableObject {
+/// Builds the source summary and hands it to Connected Apps, which delivers it only to
+/// apps the owner approved in Connected Apps settings.
+@MainActor final class HomePageExport {
     static let shared = HomePageExport()
-    private static let queue = DispatchQueue(label: "HomePageExport.writer", qos: .utility)
-    @Published var enabled = UserDefaults.standard.bool(forKey: "homePageExport.enabled.v1") {
-        didSet {
-            guard !Self.isolated else { return }
-            UserDefaults.standard.set(enabled, forKey: "homePageExport.enabled.v1")
-            if enabled { heartbeat() } else { removeExport() }
-        }
-    }
-    static let downloadURL = URL(string: "https://apps.apple.com/app/id6826961996")!
-    nonisolated static var summaryURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("HomePageShare/" + (Bundle.main.bundleIdentifier ?? "source") + "/summary.json")
-    }
-    @Published private(set) var error: String?
     private var latest: HomePageExportContent?
     private var heartbeatTask: Task<Void, Never>?
     private var onsets: [String: (String, Date)] = [:]
-    static var supported: Bool {
-        #if os(macOS) || targetEnvironment(macCatalyst)
-        return true
-        #elseif os(iOS)
-        return ProcessInfo.processInfo.isiOSAppOnMac
-        #else
-        return false
-        #endif
-    }
     private static var isolated: Bool {
         let environment = ProcessInfo.processInfo.environment
         return environment["XCTestConfigurationFilePath"] != nil || environment["XCTestBundlePath"] != nil
@@ -75,6 +46,14 @@ private struct HomePageExportSnapshot: Codable {
             || ProcessInfo.processInfo.arguments.contains { arg in
                 ["uitest", "fixture", "acceptance", "isolated"].contains { arg.lowercased().contains($0) }
             }
+    }
+    private init() {
+        guard !Self.isolated else { return }
+        // The former public summary broadcast was removed; drop its opt-in and its last file.
+        UserDefaults.standard.removeObject(forKey: "homePageExport.enabled.v1")
+        let legacy = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("HomePageShare/" + (Bundle.main.bundleIdentifier ?? "source") + "/summary.json")
+        DispatchQueue.global(qos: .utility).async { try? FileManager.default.removeItem(at: legacy) }
     }
     func update(_ content: HomePageExportContent) {
         if !Self.isolated, let latest {
@@ -101,102 +80,31 @@ private struct HomePageExportSnapshot: Codable {
     }
     func heartbeat() {
         guard !Self.isolated, let latest else { return }
-        do {
-            let now = Date()
-            var items = latest.items
-            for index in items.indices {
-                let item = items[index]
-                if onsets[item.id]?.0 != item.revision {
-                    let key = "homePageExport.onset.\(latest.sourceID).\(item.id)"
-                    let saved = UserDefaults.standard.dictionary(forKey: key)
-                    let date = saved?["revision"] as? String == item.revision ? (saved?["date"] as? Date ?? now) : now
-                    onsets[item.id] = (item.revision, date)
-                    UserDefaults.standard.set(["revision": item.revision, "date": date], forKey: key)
-                }
-                items[index].createdAt = onsets[item.id]?.1 ?? now
-                items[index].revision = item.revision + "|" + String(Int(items[index].createdAt.timeIntervalSince1970))
-                items[index].expiresAt = now.addingTimeInterval(900)
+        let now = Date()
+        var items = latest.items
+        for index in items.indices {
+            let item = items[index]
+            if onsets[item.id]?.0 != item.revision {
+                let key = "homePageExport.onset.\(latest.sourceID).\(item.id)"
+                let saved = UserDefaults.standard.dictionary(forKey: key)
+                let date = saved?["revision"] as? String == item.revision ? (saved?["date"] as? Date ?? now) : now
+                onsets[item.id] = (item.revision, date)
+                UserDefaults.standard.set(["revision": item.revision, "date": date], forKey: key)
             }
-            let snapshot = HomePageExportSnapshot(sourceID: latest.sourceID, generatedAt: now,
-                expiresAt: now.addingTimeInterval(900), summary: latest.summary, state: latest.state, items: items)
-            let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = [.sortedKeys]
-            let data = try encoder.encode(snapshot)
-            ConnectedApps.shared.publish(data)
-            guard enabled, Self.supported else { return }
-            guard data.count <= 32768 else { error = "Summary is too large to share."; return }
-            let file = Self.summaryURL
-            Self.queue.async { [weak self] in
-                do {
-                    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try data.write(to: file, options: [.atomic, .completeFileProtectionUnlessOpen])
-                    #if os(macOS)
-                    if let raw = String(data: data, encoding: .utf8) {
-                        DistributedNotificationCenter.default().postNotificationName(.init("com.zacharysturman.homepage.snapshot.v1"), object: raw, userInfo: nil, deliverImmediately: true)
-                    }
-                    #endif
-                    Task { @MainActor in self?.error = nil }
-                } catch { Task { @MainActor in self?.error = "Could not save the shared summary." } }
-            }
-        } catch { self.error = "Could not prepare the summary." }
-    }
-    func sendCurrentSummary() {
-        guard enabled, !Self.isolated else { return }
-        Self.queue.async { [weak self] in
-            guard let data = try? Data(contentsOf: Self.summaryURL), data.count <= 32768,
-                  let raw = String(data: data, encoding: .utf8) else { return }
-            var c = URLComponents(); c.scheme = "homepage"; c.host = "receive"
-            c.queryItems = [.init(name: "snapshot", value: raw)]
-            guard let url = c.url else { return }
-            Task { @MainActor in
-                #if os(macOS)
-                if !NSWorkspace.shared.open(url) { self?.error = "Install Home Page using the download link below." }
-                #elseif os(iOS)
-                UIApplication.shared.open(url, options: [:]) { opened in
-                    if !opened { Task { @MainActor in self?.error = "Install Home Page using the download link below." } }
-                }
-                #endif
-            }
+            items[index].createdAt = onsets[item.id]?.1 ?? now
+            items[index].revision = item.revision + "|" + String(Int(items[index].createdAt.timeIntervalSince1970))
+            items[index].expiresAt = now.addingTimeInterval(900)
         }
+        let snapshot = HomePageExportSnapshot(sourceID: latest.sourceID, generatedAt: now,
+            expiresAt: now.addingTimeInterval(900), summary: latest.summary, state: latest.state, items: items)
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(snapshot) else { return }
+        ConnectedApps.shared.publish(data)
     }
-    private func removeExport() {
-        guard !Self.isolated else { return }
-        let file = Self.summaryURL
-        Self.queue.async { try? FileManager.default.removeItem(at: file) }
-    }
-
 }
 
 struct HomePageExportSettings: View {
-    @ObservedObject private var exporter = HomePageExport.shared
-    var body: some View {
-        ConnectedAppsSettings()
-        if HomePageExport.supported {
-            Section("Legacy Home Page Summary") {
-                Toggle("Broadcast a legacy summary locally", isOn: $exporter.enabled)
-                Button("Send Current Summary") { exporter.sendCurrentSummary() }.disabled(!exporter.enabled)
-                Link("Get Home Page on the Mac App Store", destination: HomePageExport.downloadURL)
-                Text("Home Page is a separate Mac dashboard. Native Mac summaries are shared locally while both apps run. No shared folder is required. For Shortcuts, add Get Home Page Summary and connect it in Home Page. On iOS-on-Mac and Catalyst, use Shortcuts or Send Current Summary.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text("Shares status and counts only, with other local apps able to receive the Mac summary. No notes, histories, credentials, or media. Summaries become stale after 15 minutes. Disable sharing to stop future updates.")
-                    .font(.caption).foregroundStyle(.secondary)
-                if let error = exporter.error { Text(error).font(.caption).foregroundStyle(.orange) }
-            }
-        }
-    }
-}
-
-struct GetHomePageSummaryIntent: AppIntent {
-    static let title: LocalizedStringResource = "Get Home Page Summary"
-    static let description = IntentDescription("Returns the latest optional status summary as JSON. Enable Share with Home Page in this app first. The summary includes its original update time and expiry.")
-    func perform() async throws -> some IntentResult & ReturnsValue<String> {
-        guard UserDefaults.standard.bool(forKey: "homePageExport.enabled.v1"),
-              let data = try? Data(contentsOf: HomePageExport.summaryURL), data.count <= 32768,
-              let text = String(data: data, encoding: .utf8) else { throw HomePageSummaryUnavailable() }
-        return .result(value: text)
-    }
-}
-private struct HomePageSummaryUnavailable: LocalizedError {
-    var errorDescription: String? { "Enable Share with Home Page and open the source app to prepare a current summary." }
+    var body: some View { ConnectedAppsSettings() }
 }
 
 private struct HomePageExportModifier: ViewModifier {
@@ -240,13 +148,14 @@ extension AppModel {
 #if os(macOS)
 extension AppModel {
     func refreshHomePageBackupSummary() async {
-        guard HomePageExport.shared.enabled, appSupport.standardizedFileURL == Self.sharedSupportDirectory().standardizedFileURL else { return }
+        guard appSupport.standardizedFileURL == Self.sharedSupportDirectory().standardizedFileURL else { return }
         homePageBackupWarnings = await Task.detached(priority: .utility) { () -> Int? in
             guard let home = getpwuid(getuid())?.pointee.pw_dir else { return nil }
             let paths = AgentPaths(home: URL(fileURLWithPath: String(cString: home)).appendingPathComponent("Library/Application Support/FilesBackups"))
             guard let config = try? paths.loadConfiguration() else { return nil }
             let statuses = StatusStore(paths: paths).loadAll()
             return config.jobs.filter { job in
+                guard job.enabled else { return false }  // disabled jobs are not expected to run
                 guard let status = statuses.first(where: { $0.jobID == job.id }) else { return true }
                 if case .current = status.protection { return [.failed, .blocked, .interrupted].contains(status.normalized(now: .now).state) }
                 return true

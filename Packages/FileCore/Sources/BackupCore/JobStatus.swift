@@ -50,6 +50,9 @@ public struct JobStatus: Codable, Hashable, Sendable {
     public var lastCheckAt: Date?
     public var lastCheckPassed: Bool?
     public var lastCheckMessage: String?
+    /// Last size-limit cleanup (oldest snapshots removed to fit the limit).
+    public var lastRetentionAt: Date?
+    public var lastRetentionMessage: String?
 
     public static let heartbeatDeadline: TimeInterval = 300
 
@@ -71,6 +74,24 @@ public struct JobStatus: Codable, Hashable, Sendable {
             return copy
         }
         return self
+    }
+
+    /// The status only reports a scheduler waiting for a disk or a network,
+    /// not the outcome of a run.
+    var isWaiting: Bool { message?.hasPrefix("Waiting for ") == true }
+
+    /// What was waited for is there and no run is due: show the outcome of
+    /// the last run again instead of an obstacle that is gone.
+    mutating func endWaiting() {
+        guard isWaiting else { return }
+        message = nil
+        guard state == .blocked else { return }
+        if scheduler.consecutiveFailures > 0 {
+            state = .failed
+            message = "The last backup attempt failed. It is retried automatically."
+        } else {
+            state = scheduler.lastSuccessAt == nil ? .idle : .succeeded
+        }
     }
 
     public var protection: ProtectionStatus {

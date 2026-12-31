@@ -19,6 +19,7 @@ struct FileDetailView: View {
     @State private var renameText = ""
     @State private var moving = false
     @State private var confirmingDelete = false
+    @State private var downloadFlow = DownloadFlow()
 
     private var trash: Bool { capabilities?.restorableTrash.isSupported == true }
 
@@ -34,6 +35,13 @@ struct FileDetailView: View {
                 Section { Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red) }
             }
             Section {
+                Button { Task { await downloadFlow.start([item], from: connection, model: model) } } label: {
+                    Label("Download to This \(DownloadFlow.deviceName)", systemImage: "arrow.down.circle")
+                }
+                .disabled(downloadFlow.isBusy)
+                .accessibilityIdentifier("downloadFile")
+                if let message = downloadFlow.message { Text(message).font(.caption).foregroundStyle(.secondary) }
+                if let problem = downloadFlow.problem { Text(problem).font(.caption).foregroundStyle(.orange) }
                 Button { Task { await open(share: false) } } label: { Label("Open", systemImage: "eye") }
                     .accessibilityIdentifier("openFile")
                 Button { Task { await open(share: true) } } label: { Label("Share or Save…", systemImage: "square.and.arrow.up") }
@@ -57,6 +65,7 @@ struct FileDetailView: View {
         }
         .overlay { if let working { ProgressView(working).padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
         .navigationTitle(item.name)
+        .downloadConfirmation(downloadFlow, model: model)
         .task { await loadCapabilities() }
         .filePreview($previewURL)
         .alert("Rename", isPresented: $renaming) {

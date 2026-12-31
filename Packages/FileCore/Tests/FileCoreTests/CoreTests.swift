@@ -185,3 +185,28 @@ final class CredentialIsolationTests: XCTestCase {
         XCTAssertTrue(provider.allPaths().isEmpty)
     }
 }
+
+final class TestLeftoversTests: XCTestCase {
+    func testRemovesOnlyDemoFoldersAndNeverFollowsLinks() throws {
+        let temp = try TempDirectory()
+        let files = FileManager.default
+        let outside = temp.url.appendingPathComponent("outside", isDirectory: true)
+        let folder = temp.url.appendingPathComponent("tmp", isDirectory: true)
+        try files.createDirectory(at: outside, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: outside.appendingPathComponent("a.txt"))
+        let demo = ["UITestDownloads", "FilesBackupsUITest-\(UUID().uuidString)", "fixture-\(UUID().uuidString)"]
+        let kept = ["Previews", "FilesBackupsUITest-sync-a", "fixture-mine", "UITestDownloads2", "PhoneBackup"]
+        for name in demo + kept { try files.createDirectory(at: folder.appendingPathComponent(name), withIntermediateDirectories: true) }
+        let link = "fixture-\(UUID().uuidString)"
+        try files.createSymbolicLink(at: folder.appendingPathComponent(link), withDestinationURL: outside)
+        XCTAssertEqual(Set(TestLeftovers.remove(in: folder)), Set(demo + [link]))
+        XCTAssertEqual(Set(try files.contentsOfDirectory(atPath: folder.path)), Set(kept))
+        XCTAssertTrue(files.fileExists(atPath: outside.appendingPathComponent("a.txt").path))
+    }
+
+    func testMacCapabilitiesDoNotMentionIOS() {
+        #if os(macOS)
+        XCTAssertEqual(CapabilitySupport.transfersByApp(pausedReason: "iOS may pause them"), .supported)
+        #endif
+    }
+}

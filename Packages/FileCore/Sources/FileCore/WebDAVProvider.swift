@@ -46,7 +46,7 @@ public final class WebDAVProvider: StorageProvider, @unchecked Sendable {
             capacity: lock.withLock { reportsQuota } ? .supported : .unsupported("this server does not report quota"),
             resumableUpload: .unsupported("WebDAV has no standard partial upload; an interrupted file restarts"),
             bestVerification: .sha256Readback,
-            backgroundTransfers: .unsupported("transfers run while the app is open"),
+            backgroundTransfers: .transfersByApp(pausedReason: "transfers run while the app is open"),
             versionedBackups: .unsupported("a WebDAV folder stores files; it is not a versioned backup service")
         )
     }

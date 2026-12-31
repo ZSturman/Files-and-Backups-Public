@@ -11,6 +11,10 @@ public enum FileCoreError: Error, Equatable, Sendable, LocalizedError {
     case notADirectory(RemotePath)
     case permissionDenied(String)
     case insufficientSpace
+    /// A location's own storage allocation (for example Files) is full.
+    case allocationExceeded(String)
+    /// This device does not have room for a download.
+    case insufficientLocalSpace(needed: Int64, available: Int64)
     case stagingQuotaExceeded(needed: Int64, available: Int64)
     case unsupported(String)
     case verificationFailed(String)
@@ -30,6 +34,9 @@ public enum FileCoreError: Error, Equatable, Sendable, LocalizedError {
         case .notADirectory(let path): return "\(path) is not a folder."
         case .permissionDenied(let detail): return "Permission denied: \(detail)."
         case .insufficientSpace: return "The destination is out of space or quota."
+        case .allocationExceeded(let detail): return detail
+        case .insufficientLocalSpace(let needed, let available):
+            return "This device needs \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) free for the download but has \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file))."
         case .stagingQuotaExceeded(let needed, let available):
             return "Importing needs \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) of transfer storage but only \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file)) is available."
         case .unsupported(let what): return "Not supported by this connection: \(what)."
@@ -63,7 +70,12 @@ public enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable 
         switch self {
         case .smb: return "SMB File Share"
         case .homeServices: return "Home Services"
-        case .localFolder: return "Folder or Disk on This Mac"
+        case .localFolder:
+            #if os(macOS)
+            return "Folder or Disk on This Mac"
+            #else
+            return "Folder or USB Drive on This Device"
+            #endif
         case .webDAV: return "WebDAV (HTTPS)"
         case .sftp: return "SFTP"
         }
@@ -97,11 +109,14 @@ public struct ConnectionProfile: Identifiable, Codable, Hashable, Sendable {
     public var baseURL: String
     /// Require SMB3 encryption; connecting fails rather than downgrading.
     public var requireEncryption: Bool
-    /// Mac local folder security-scoped bookmark.
+    /// Bookmark of a folder chosen on this device.
     public var bookmark: Data?
     /// SFTP: OpenSSH-format host key recorded at setup and required afterwards.
     public var pinnedHostKey: String?
     public var createdAt: Date
+    /// Shared with the owner's other devices through iCloud Keychain. Optional
+    /// so profiles saved by earlier versions still decode.
+    public var iCloudSync: Bool?
 
     public init(
         id: UUID = UUID(), kind: ProviderKind, name: String, host: String = "", port: Int? = nil,
@@ -128,6 +143,21 @@ public struct ConnectionProfile: Identifiable, Codable, Hashable, Sendable {
         try RemotePath(rootPath)
     }
 
+    public var syncsWithICloud: Bool { iCloudSync == true }
+
+    /// The host this profile connects to (SMB/SFTP host or the URL's host).
+    public var networkHost: String {
+        switch kind {
+        case .smb, .sftp: return host
+        case .homeServices, .webDAV: return URLComponents(string: baseURL)?.host ?? ""
+        case .localFolder: return ""
+        }
+    }
+
+    public var networkRoute: NetworkRoute {
+        kind == .localFolder ? .thisDevice : NetworkRoute(host: networkHost)
+    }
+
     /// A short non-secret description for lists; never includes credentials.
     public var summary: String {
         switch kind {
@@ -139,6 +169,40 @@ public struct ConnectionProfile: Identifiable, Codable, Hashable, Sendable {
         case .webDAV: return rootPath.isEmpty ? baseURL : "\(baseURL) › \(rootPath)"
         case .sftp: return "sftp://\(username)@\(host)\(port.map { ":\($0)" } ?? "")\(rootPath.hasPrefix("/") ? "" : "/")\(rootPath)"
         case .localFolder: return rootPath.isEmpty ? "Selected folder" : rootPath
+        }
+    }
+}
+
+/// How a device reaches a location. Derived from the address; Tailscale
+/// provides only the route, never the share or the disk.
+public enum NetworkRoute: String, Sendable {
+    case tailscale, localNetwork, internet, thisDevice
+
+    public init(host rawHost: String) {
+        let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if host.hasSuffix(".ts.net") || host.hasPrefix("fd7a:115c:a1e0:") {
+            self = .tailscale
+            return
+        }
+        let octets = host.split(separator: ".").compactMap { UInt8($0) }
+        if octets.count == 4, host.split(separator: ".").count == 4 {
+            switch (octets[0], octets[1]) {
+            case (100, 64...127): self = .tailscale
+            case (10, _), (192, 168), (172, 16...31), (169, 254), (127, _): self = .localNetwork
+            default: self = .internet
+            }
+            return
+        }
+        // Bare names resolve through the LAN or Tailscale MagicDNS search domains.
+        self = host.hasSuffix(".local") || host.hasSuffix(".lan") || host.hasSuffix(".home") || !host.contains(".") ? .localNetwork : .internet
+    }
+
+    public var displayName: String {
+        switch self {
+        case .tailscale: return "Tailscale"
+        case .localNetwork: return "Local network"
+        case .internet: return "Internet"
+        case .thisDevice: return "This Mac"
         }
     }
 }
@@ -209,6 +273,18 @@ public enum CapabilitySupport: Hashable, Sendable {
     public var isSupported: Bool {
         if case .supported = self { return true }
         return false
+    }
+}
+
+extension CapabilitySupport {
+    /// Transfers by the app itself. The Mac does not suspend apps, so they go on behind other windows;
+    /// an iPhone or iPad may pause them.
+    public static func transfersByApp(pausedReason: String) -> CapabilitySupport {
+        #if os(macOS)
+        return .supported
+        #else
+        return .unsupported(pausedReason)
+        #endif
     }
 }
 

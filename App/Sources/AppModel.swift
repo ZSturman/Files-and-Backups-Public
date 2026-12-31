@@ -16,6 +16,15 @@ import UIKit
 final class AppModel {
     private(set) var connections: [ConnectionProfile] = []
     private(set) var jobs: [TransferJob] = []
+    private(set) var downloads: [DownloadJob] = []
+    /// Usage, last backup and reachability per location, for the home screen.
+    var summaries: [UUID: LocationSummary] = [:]
+    /// Shares locations with the owner's other devices (nil in UI tests).
+    let locationSync: (any LocationSyncStore)?
+    var lastSyncError: String?
+    /// What happened during the last stay in the background (UI tests read it).
+    private(set) var backgroundReport: String?
+    private var backgroundStart: (bytes: Int64, continued: Bool)?
     var verifyByReadBack: Bool {
         didSet { AppModel.defaults.set(verifyByReadBack, forKey: "verifyByReadBack") }
     }
@@ -32,9 +41,15 @@ final class AppModel {
     let connectionStore: ConnectionStore
     let staging: StagingArea
     let queue: TransferQueue
+    let downloadQueue: DownloadQueue
     let appSupport: URL
+    let background = BackgroundTransfers()
+    #if os(iOS)
+    private(set) var phoneBackup: PhoneBackupController!
+    #endif
 
-    init(appSupport: URL? = nil, credentials: (any CredentialStore)? = nil) {
+    init(appSupport: URL? = nil, credentials: (any CredentialStore)? = nil, locationSync: (any LocationSyncStore)? = ICloudKeychainLocationSync()) {
+        self.locationSync = locationSync
         let support = appSupport ?? AppModel.sharedSupportDirectory()
         self.appSupport = support
         let credentials = credentials ?? KeychainCredentialStore()
@@ -51,8 +66,20 @@ final class AppModel {
             }
             return try ProviderFactory.make(profile: profile, secret: try credentials.secret(for: id))
         }
+        downloadQueue = DownloadQueue(storeURL: support.appendingPathComponent("downloads.json"),
+                                      documentsDirectory: AppModel.documentsDirectory) { id in
+            guard let profile = connectionStore.load().first(where: { $0.id == id }) else {
+                throw FileCoreError.invalidConfiguration("this location was removed")
+            }
+            return try ProviderFactory.make(profile: profile, secret: try credentials.secret(for: id))
+        }
         connections = connectionStore.load()
+        #if os(iOS)
+        phoneBackup = PhoneBackupController(model: self)
+        #endif
         observeQueue()
+        background.register(model: self)
+        mergeSyncedLocations()
         Task { await refreshPiPreferences() }
         let pending = TransferInbox(directory: support.appendingPathComponent("Inbox", isDirectory: true)).collect()
         Task { [staging, queue] in
@@ -99,19 +126,38 @@ final class AppModel {
         Task { [weak self, queue] in
             for await jobs in await queue.updates() {
                 self?.jobs = jobs.sorted { $0.createdAt > $1.createdAt }
+                self?.transfersChanged()
             }
         }
+        Task { [weak self, downloadQueue] in
+            for await jobs in await downloadQueue.updates() {
+                self?.downloads = jobs.sorted { $0.createdAt > $1.createdAt }
+                self?.transfersChanged()
+            }
+        }
+    }
+
+    private func transfersChanged() {
+        background.update(uploads: jobs, downloads: downloads)
+        // The job lists arrive asynchronously after enqueueing, so request
+        // background time here rather than only where transfers start.
+        background.workStarted()
+    }
+
+    /// The app's Documents folder; on iOS it appears in Files › On My iPhone.
+    nonisolated static var documentsDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
     // MARK: Connections
 
     func refreshPiPreferences() async {
-        guard AppModel.defaults.string(forKey: "piConnection.profile.v1") != nil else { return }
+        guard AppModel.defaults.string(forKey: AppModel.piMarker) != nil else { return }
         do {
-            let client = try PairingClient(expectedPreset: "files-backups", keychainService: "com.zacharysturman.filesbackups.pi")
+            let client = try PairingClient(expectedPreset: AppModel.piPreset, keychainService: AppModel.piKeychainService)
             guard client.credential != nil else { return }
             try await client.refresh()
-            AppModel.defaults.set(client.connection?.preferences["upload_folder"], forKey: "piConnection.uploadFolder.v1")
+            AppModel.defaults.set(client.connection?.preferences["upload_folder"], forKey: AppModel.piUploadFolderKey)
         } catch {
             // The adapter's ordinary requests report availability/auth errors.
             // Keep the last good preference during an outage.
@@ -125,11 +171,18 @@ final class AppModel {
     func save(_ profile: ConnectionProfile, secret: String?) throws {
         try connectionStore.upsert(profile, secret: secret)
         connections = connectionStore.load()
+        if profile.syncsWithICloud { publishToICloud(profile) }
+    }
+
+    func reloadConnections() {
+        connections = connectionStore.load()
     }
 
     func remove(_ profile: ConnectionProfile) throws {
         try connectionStore.remove(profile.id)
         connections = connectionStore.load()
+        summaries[profile.id] = nil
+        if profile.syncsWithICloud { withdrawFromICloud(profile.id) }
     }
 
     // MARK: Transfers
@@ -169,16 +222,22 @@ final class AppModel {
                 ))
             }
             for job in newJobs { await queue.enqueue(job) }
+            if !newJobs.isEmpty { background.workStarted() }
         } catch {
             lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
 
     func pause(_ job: TransferJob) { Task { await queue.pause(job.id) } }
-    func resume(_ job: TransferJob) { Task { await queue.resume(job.id) } }
-    func retry(_ job: TransferJob) { Task { await queue.retry(job.id) } }
+    func resume(_ job: TransferJob) { Task { await queue.resume(job.id) }; background.workStarted() }
+    func retry(_ job: TransferJob) { Task { await queue.retry(job.id) }; background.workStarted() }
     func cancel(_ job: TransferJob) { Task { await queue.cancel(job.id) } }
-    func clearFinished() { Task { await queue.removeFinished() } }
+    func clearFinished() { Task { await queue.removeFinished(); await downloadQueue.removeFinished() } }
+
+    func pause(_ job: DownloadJob) { Task { await downloadQueue.pause(job.id) } }
+    func resume(_ job: DownloadJob) { Task { await downloadQueue.resume(job.id) }; background.workStarted() }
+    func retry(_ job: DownloadJob) { Task { await downloadQueue.retry(job.id) }; background.workStarted() }
+    func cancel(_ job: DownloadJob) { Task { await downloadQueue.cancel(job.id) } }
 
     var stagingUsedBytes: Int64 { staging.usedBytes() }
 
@@ -186,24 +245,59 @@ final class AppModel {
 
     /// iOS suspends sockets in the background: stop at a durable point and
     /// continue when the app becomes active again.
+    private var transferredBytes: Int64 {
+        jobs.reduce(0) { $0 + $1.committedBytes } + downloads.reduce(0) { $0 + $1.receivedBytes }
+    }
+
     func didEnterBackground() {
+        backgroundStart = (transferredBytes, background.keepsRunningInBackground)
         #if canImport(UIKit)
+        // iOS 26+: a continued-processing task keeps transfers running with
+        // system progress. Otherwise stop at a durable point.
+        if background.keepsRunningInBackground { return }
         var task: UIBackgroundTaskIdentifier = .invalid
         task = UIApplication.shared.beginBackgroundTask(withName: "Pause transfers") {
             UIApplication.shared.endBackgroundTask(task)
         }
         Task {
             await queue.suspendForBackground()
+            await downloadQueue.suspendForBackground()
             UIApplication.shared.endBackgroundTask(task)
         }
         #endif
     }
 
+    /// The system ended background time: stop at a durable point.
+    func backgroundTimeExpired() async {
+        await queue.suspendForBackground()
+        await downloadQueue.suspendForBackground()
+    }
+
     func didBecomeActive() {
+        if let start = backgroundStart {
+            backgroundReport = "continued=\(start.continued) moved=\(transferredBytes - start.bytes) \(background.diagnostics)"
+                + (background.lastSubmitError.map { " submitError=\($0)" } ?? "")
+            backgroundStart = nil
+        }
         Task { await refreshPiPreferences() }
         connections = connectionStore.load()
+        mergeSyncedLocations()
         importInbox()
-        Task { await queue.resumeAfterInterruption() }
+        Task {
+            await queue.resumeAfterInterruption()
+            await downloadQueue.resumeAfterInterruption()
+            background.workStarted()
+        }
+    }
+
+    /// Runs while the app is open: every minute, transfers stopped by a lost connection are tried again.
+    func keepRetryingLostConnections() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(60))
+            guard !Task.isCancelled, backgroundStart == nil else { continue }
+            await queue.retryLostConnections()
+            await downloadQueue.retryLostConnections()
+        }
     }
 }
 

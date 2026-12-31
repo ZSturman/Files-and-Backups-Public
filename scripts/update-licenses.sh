@@ -46,8 +46,8 @@ AMSMB2-4.0.3-timeout-use-after-free.patch). Upstream sources:
   https://github.com/sahlberg/libsmb2/tree/{LIBSMB2}
 
 You may modify these libraries and rebuild the app against your modified
-version: the app's own source is available from the project owner on
-request, and the package manifest builds AMSMB2 as a replaceable dynamic
+version: the app's own source is at
+https://github.com/ZSturman/Files-and-Backups-Public, and the package manifest builds AMSMB2 as a replaceable dynamic
 library. Contact: the app's support address listed with the distribution.
 """
 vendor = os.path.join(os.path.dirname(pkg), "Vendor", "AMSMB2")

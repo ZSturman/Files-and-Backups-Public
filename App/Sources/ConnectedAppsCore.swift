@@ -1,4 +1,4 @@
-// Connected Apps protocol 1. Keep vendored copies byte-identical. No private database access.
+// Connected Apps protocol 1. Copies in other apps may list more apps. No private database access.
 import Foundation
 import CryptoKit
 import Darwin
@@ -17,12 +17,21 @@ public struct ConnectedApp: Codable, Equatable, Identifiable, Sendable {
         .init("recallable", "Recallable", "recallable"),
         .init("trackables", "Trackables", "trackables"),
         .init("content-manager", "Content Manager", "contentmanager"),
-        .init("casino-exit", "Casino Exit", "casinoexit"),
         .init("camera-monitor", "Camera Monitor", "cameramonitor"),
-        .init("files-backups", "Files & Backups", "filesbackups"),
-        .init("inbox-review", "Inbox Review", "inboxreview")
+        .init("files-backups", "Files & Backups", "filesbackups")
     ]
-    public static func named(_ id: String) -> Self? { catalog.first { $0.id == id } }
+    public static func named(_ id: String) -> Self? {
+        if let app = catalog.first(where: { $0.id == id }) { return app }
+        #if DEBUG
+        // A disposable test identity of a catalog app ("better-workspace.fixture"); development builds only.
+        if id.hasSuffix(fixtureSuffix), let base = catalog.first(where: { $0.id == String(id.dropLast(fixtureSuffix.count)) }) {
+            return .init(id, base.name + " (test data)", base.scheme)
+        }
+        #endif
+        return nil
+    }
+    public static let fixtureSuffix = ".fixture"
+    public var isFixture: Bool { id.hasSuffix(Self.fixtureSuffix) }
 }
 
 public struct ConnectionCapability: Codable, Hashable, Identifiable, Sendable {
@@ -44,7 +53,8 @@ public struct ConnectionCapability: Codable, Hashable, Identifiable, Sendable {
 }
 
 public enum ConnectionFailure: String, Error, LocalizedError {
-    case invalidMessage, incompatibleVersion, expired, denied, changedIdentity, unavailable, storage, staleSettings, conflict
+    case invalidMessage, incompatibleVersion, expired, denied, changedIdentity, unavailable, storage, staleSettings
+    case permissionsUnavailable, invalidPermissions, conflict
     public var errorDescription: String? {
         switch self {
         case .conflict: "The source changed since this card was read. Reload before trying again."
@@ -52,9 +62,11 @@ public enum ConnectionFailure: String, Error, LocalizedError {
         case .incompatibleVersion: "These app versions cannot connect. Update the older app."
         case .expired: "This connection request has expired. Request access again."
         case .denied: "The source app has not granted this operation."
-        case .changedIdentity: "This app's installation key changed. Disconnect and pair again."
+        case .changedIdentity: "This app's identity changed (for example after a reinstall) and it can't be confirmed. Disconnect it in Connected Apps, then request access again."
         case .unavailable: "The source has no current data available. Open it and try again."
         case .storage: "Connection settings could not be saved. Existing settings were preserved."
+        case .permissionsUnavailable: "Connection permissions are temporarily unavailable. They will reload automatically when accessible."
+        case .invalidPermissions: "Connection permissions could not be validated. The original settings were preserved."
         case .staleSettings: "Connection permissions changed in another app instance. Review the current settings and try again."
         }
     }
@@ -68,6 +80,9 @@ public struct ConnectionRequest: Codable, Equatable, Identifiable, Sendable {
     public let publicKey: Data
     public let capabilities: [String]
     public let expiresAt: Date
+    /// HMAC proving the requester holds the private key for `publicKey`, keyed by an agreement with the
+    /// provider's published identity. Absent for requesters that don't know the provider's key.
+    public var proof: Data? = nil
     public init(requesterID: String, providerID: String, publicKey: Data, capabilities: [String], now: Date = .now) {
         id = UUID(); self.requesterID = requesterID; self.providerID = providerID
         self.publicKey = publicKey; self.capabilities = capabilities; expiresAt = now.addingTimeInterval(600)
@@ -80,6 +95,29 @@ public struct ConnectionRequest: Codable, Equatable, Identifiable, Sendable {
               Set(capabilities).count == capabilities.count, Set(capabilities).isSubset(of: supported)
         else { throw ConnectionFailure.invalidMessage }
         guard expiresAt > now, expiresAt <= now.addingTimeInterval(605) else { throw ConnectionFailure.expired }
+    }
+    private var proofMessage: Data {
+        var data = Data(id.uuidString.utf8)
+        for part in [requesterID, providerID] { data += Data(part.utf8); data.append(0) }
+        data += publicKey
+        for capability in capabilities { data += Data(capability.utf8); data.append(0) }
+        withUnsafeBytes(of: expiresAt.timeIntervalSinceReferenceDate.bitPattern.bigEndian) { data += Data($0) }
+        return data
+    }
+    private static func proofKey(_ secret: SharedSecret, _ requesterID: String, _ providerID: String) -> SymmetricKey {
+        secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data("connected-apps.request-proof.v1".utf8),
+                                       sharedInfo: Data((requesterID + "\u{0}" + providerID).utf8), outputByteCount: 32)
+    }
+    /// Signs the request for one provider, whose published public key the requester looked up.
+    public mutating func prove(with privateKey: Curve25519.KeyAgreement.PrivateKey, providerKey: Data) throws {
+        let secret = try privateKey.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: providerKey))
+        proof = Data(HMAC<SHA256>.authenticationCode(for: proofMessage, using: Self.proofKey(secret, requesterID, providerID)))
+    }
+    /// True only when whoever built this request holds the private key for `publicKey`.
+    public func hasValidProof(providerPrivateKey: Curve25519.KeyAgreement.PrivateKey) -> Bool {
+        guard let proof, proof.count == 32, let peer = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: publicKey),
+              let secret = try? providerPrivateKey.sharedSecretFromKeyAgreement(with: peer) else { return false }
+        return HMAC<SHA256>.isValidAuthenticationCode(proof, authenticating: proofMessage, using: Self.proofKey(secret, requesterID, providerID))
     }
     /// Compare in both apps before approving. A URL scheme alone does not authenticate an app.
     public var verificationCode: String {
@@ -107,6 +145,19 @@ public struct ConnectionGrant: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+/// Availability of the current authorization state. Only readable, verified grants can authorize operations.
+public enum ConnectionPermissionState: String, Sendable {
+    case notLoaded, noApprovals, loaded, temporarilyUnavailable, invalid
+
+    public var problem: ConnectionFailure? {
+        switch self {
+        case .temporarilyUnavailable: .permissionsUnavailable
+        case .invalid: .invalidPermissions
+        default: nil
+        }
+    }
+}
+
 /// All grants/inbox/outbox live in the owner app's private container. No shared writable store.
 public struct ConnectionLedger: Codable, Equatable, Sendable {
     public var version = 1
@@ -114,6 +165,8 @@ public struct ConnectionLedger: Codable, Equatable, Sendable {
     public var outgoing: [ConnectionRequest] = []
     public var granted: [ConnectionGrant] = []
     public var received: [ConnectionGrant] = []
+    /// Optional in v1 for compatibility. Only explicit disconnects and verified revocations add entries.
+    public var revokedSources: Set<String>?
     public init() {}
     public mutating func enqueue(_ request: ConnectionRequest, providerID: String, supported: Set<String>, now: Date = .now) throws {
         try request.validate(providerID: providerID, supported: supported, now: now)
@@ -149,10 +202,31 @@ public struct ConnectionLedger: Codable, Equatable, Sendable {
         return next
     }
     public func hasPendingIncoming(now: Date = .now) -> Bool { incoming.contains { $0.expiresAt > now } }
-    public static func load(_ url: URL) throws -> Self {
-        guard FileManager.default.fileExists(atPath: url.path) else { return .init() }
-        let data = try Data(contentsOf: url)
-        guard data.count <= 262144 else { throw ConnectionFailure.storage }
+    public mutating func removeReceivedGrant(from source: String) {
+        if received.contains(where: { $0.peerID == source }) {
+            if revokedSources == nil { revokedSources = [] }
+            revokedSources?.insert(source)
+        }
+        received.removeAll { $0.peerID == source }
+    }
+
+    public static func load(_ url: URL) throws -> Self { try readStored(url) ?? .init() }
+
+    /// Only a missing file represents a new ledger. Metadata checks can mask access errors.
+    public static func readStored(_ url: URL) throws -> Self? {
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return nil
+        }
+        defer { try? handle.close() }
+        let limit = 262144
+        var data = Data()
+        while data.count <= limit, let chunk = try handle.read(upToCount: limit + 1 - data.count), !chunk.isEmpty {
+            data.append(chunk)
+        }
+        guard data.count <= limit else { throw ConnectionFailure.invalidPermissions }
         let ledger = try JSONDecoder().decode(Self.self, from: data)
         guard ledger.version == 1 else { throw ConnectionFailure.incompatibleVersion }
         return ledger
@@ -183,7 +257,7 @@ public struct ConnectionMessage: Codable, Sendable {
         let key = try Self.key(privateKey, peerKey, senderID, recipientID)
         ciphertext = try AES.GCM.seal(JSONEncoder().encode(payload), using: key).combined!
     }
-    public func open(recipientID: String, privateKey: Curve25519.KeyAgreement.PrivateKey, pinnedKey: Data? = nil) throws -> ConnectionPayload {
+    public func open(recipientID: String, privateKey: Curve25519.KeyAgreement.PrivateKey, pinnedKey: Data? = nil, localPublication: Bool = false) throws -> ConnectionPayload {
         guard version == 1 else { throw ConnectionFailure.incompatibleVersion }
         guard self.recipientID == recipientID, senderID != recipientID,
               ConnectedApp.named(senderID) != nil, ciphertext.count <= 65536 else { throw ConnectionFailure.invalidMessage }
@@ -191,7 +265,8 @@ public struct ConnectionMessage: Codable, Sendable {
         let key = try Self.key(privateKey, publicKey, senderID, recipientID)
         let box = try AES.GCM.SealedBox(combined: ciphertext)
         let payload = try JSONDecoder().decode(ConnectionPayload.self, from: AES.GCM.open(box, using: key))
-        guard payload.expiresAt > .now, payload.expiresAt <= Date().addingTimeInterval(605) else { throw ConnectionFailure.expired }
+        if localPublication, !["update", "revoke"].contains(payload.kind) { throw ConnectionFailure.invalidMessage }
+        guard payload.expiresAt > .now, payload.expiresAt <= Date().addingTimeInterval(localPublication ? 905 : 605) else { throw ConnectionFailure.expired }
         return payload
     }
     private static func key(_ key: Curve25519.KeyAgreement.PrivateKey, _ peer: Data, _ sender: String, _ recipient: String) throws -> SymmetricKey {
@@ -209,9 +284,9 @@ public struct ConnectionPayload: Codable, Sendable {
     public let data: Data?
     public let expiresAt: Date
     public init(id: UUID = UUID(), kind: String, capability: String = "summary.read.v1",
-                capabilities: Set<String>? = nil, data: Data? = nil, now: Date = .now) {
+                capabilities: Set<String>? = nil, data: Data? = nil, now: Date = .now, lifetime: TimeInterval = 120) {
         self.id = id; self.kind = kind; self.capability = capability
-        self.capabilities = capabilities; self.data = data; expiresAt = now.addingTimeInterval(120)
+        self.capabilities = capabilities; self.data = data; expiresAt = now.addingTimeInterval(lifetime)
     }
 }
 

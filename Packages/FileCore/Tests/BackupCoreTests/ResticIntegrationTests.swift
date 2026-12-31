@@ -99,6 +99,60 @@ final class ResticIntegrationTests: XCTestCase {
     /// Restic and the verifier must agree on what was excluded: anything
     /// restic skipped must also be skipped by verification, or a correct
     /// restore would be reported as missing files.
+    func testSizeLimitRemovesOnlyOldestSnapshotsAndKeepsNewest() async throws {
+        var job = try makeJob()
+        let runner = BackupRunner(paths: paths, configuration: AgentConfiguration(jobs: [job]))
+        runner.heartbeatInterval = 1
+        try await runner.initializeRepository(job)
+        // Each run holds 1 MB that no other snapshot shares.
+        let unique = source.appendingPathComponent("Other/unique.bin")
+        var created: [String] = []
+        for seed in 0..<4 {
+            var generator = SystemRandomNumberGenerator()
+            try Data((0..<1_000_000).map { _ in UInt8.random(in: 0...255, using: &generator) }).write(to: unique)
+            _ = seed
+            let status = try await runner.run(job, reason: .manual)
+            created.append(try XCTUnwrap(status.snapshotID))
+        }
+        let full = try await runner.repositorySize(job)
+        XCTAssertGreaterThan(full, 4_000_000)
+
+        // Already under the limit: nothing happens.
+        let untouched = try await runner.enforceSizeLimit(job, limit: full + 1)
+        XCTAssertNil(untouched)
+        let allSnapshots = try await runner.snapshots(job)
+        XCTAssertEqual(allSnapshots.count, 4)
+
+        job.sizeLimitBytes = full - 1_500_000
+        let enforced = try await runner.enforceSizeLimit(job, limit: job.sizeLimitBytes!)
+        let result = try XCTUnwrap(enforced)
+        XCTAssertLessThanOrEqual(result.sizeAfter, job.sizeLimitBytes!)
+        let remaining = try await runner.snapshots(job).map(\.id)
+        XCTAssertTrue(remaining.contains(created.last!), "the newest snapshot is always kept")
+        XCTAssertTrue(result.removed.allSatisfy { !remaining.contains($0) })
+        XCTAssertEqual(Set(result.removed), Set(created.prefix(result.removed.count)), "only the oldest are removed")
+
+        // A limit smaller than the newest backup removes the rest but never the newest.
+        let small = try await runner.enforceSizeLimit(job, limit: 10_000)
+        let tooSmall = try XCTUnwrap(small)
+        XCTAssertTrue(tooSmall.message.contains("Raise the Backups limit"))
+        let last = try await runner.snapshots(job).map(\.id)
+        XCTAssertEqual(last, [created.last!])
+    }
+
+    func testSizeRetentionPlanKeepsNewestOfEverySeries() throws {
+        func snapshot(_ id: String, _ day: Double, tag: String) throws -> ResticSnapshot {
+            let json = #"{"id":"\#(id)","time":"\#(ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: day * 86_400)))","hostname":"mac","paths":["/w"],"tags":["\#(tag)"]}"#
+            return try JSONDecoder().decode(ResticSnapshot.self, from: Data(json.utf8))
+        }
+        let workspace = try (1...9).map { try snapshot(String(repeating: "a", count: 7) + "\($0)", Double($0), tag: "job-mac-workspace") }
+        let projects = try [snapshot("bbbbbbb1", 0.5, tag: "job-mac-projects")]
+        let plan = SizeRetention.plan(workspace + projects)
+        XCTAssertEqual(plan.forget.map(\.id), ["aaaaaaa1", "aaaaaaa2"], "a quarter of the oldest eligible")
+        XCTAssertEqual(Set(plan.protected.map(\.id)), ["aaaaaaa9", "bbbbbbb1"])
+        XCTAssertTrue(SizeRetention.plan(projects).forget.isEmpty)
+    }
+
     func testVerificationSkipsExactlyWhatResticExcluded() async throws {
         let extra: [String: String] = [
             "Projects/app/node_modules/dep/index.js": "x\n",

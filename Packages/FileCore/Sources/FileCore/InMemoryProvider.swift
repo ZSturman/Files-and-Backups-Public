@@ -27,6 +27,7 @@ public final class InMemoryProvider: ByteStorageProvider, @unchecked Sendable {
     private let lock = NSLock()
     public var faults = Faults()
     public private(set) var bytesWritten: Int64 = 0
+    public private(set) var bytesRead: Int64 = 0
     public private(set) var connectCount = 0
     public var reportsCapacity: Bool
 
@@ -168,6 +169,7 @@ public final class InMemoryProvider: ByteStorageProvider, @unchecked Sendable {
             guard case .file(let data, _) = nodes[path] else { throw FileCoreError.notFound(path) }
             let start = Int(min(offset, Int64(data.count)))
             let end = min(start + length, data.count)
+            bytesRead += Int64(end - start)
             return data.subdata(in: start..<end)
         }
     }

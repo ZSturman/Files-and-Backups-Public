@@ -52,7 +52,7 @@ public final class SFTPProvider: ByteStorageProvider, @unchecked Sendable {
             restorableTrash: .unsupported("SFTP has no restorable Trash; deletes are permanent"),
             capacity: .unsupported("SFTP v3 does not report free space"),
             resumableUpload: .supported, bestVerification: .sha256Readback,
-            backgroundTransfers: .unsupported("SFTP transfers pause when iOS suspends the app and continue when it reopens"),
+            backgroundTransfers: .transfersByApp(pausedReason: "SFTP transfers pause when iOS suspends the app and continue when it reopens"),
             versionedBackups: .unsupported("an SFTP folder stores files; it is not a versioned backup service")
         )
     }

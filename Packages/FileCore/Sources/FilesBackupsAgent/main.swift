@@ -38,6 +38,12 @@ usage: fbbackup-agent <command> [options]
       Restore into a new/empty folder (never the live source); --verify
       compares SHA-256 of restored files with the live source.
   retention-preview --job ID  Dry-run 24h/14d/8w/12m retention. Never prunes.
+  set-size-limit --job ID --gb N|none
+      Keep the job's repository under N GB: after each successful backup the
+      oldest snapshots are removed (the newest of every series is kept).
+      With reporting on, the Home Services Backups allocation also applies.
+  size-limit-preview --job ID  Show the limit, the repository size, and what
+                            the first cleanup round would remove (read-only).
   check --job ID [--read-data-subset 5%]   Read-only repository integrity check.
   set-schedule --job ID --hour H --minute M  Change a job's daily time.
   unlock-stale --job ID     Remove only stale restic locks (never data).
@@ -138,6 +144,8 @@ func describe(_ status: JobStatus, job: BackupJobConfiguration) -> String {
     formatter.timeStyle = .short
     var lines = ["\(job.name) [\(job.id)]: \(status.state.rawValue)\(job.enabled ? "" : " (disabled: not scheduled)")"]
     switch status.protection {
+    case .current(let date) where !job.enabled, .overdue(let date, _) where !job.enabled:
+        lines.append("  protection: not scheduled — last snapshot \(formatter.string(from: date))")
     case .unprotected: lines.append("  protection: UNPROTECTED — no successful snapshot recorded by this companion")
     case .current(let date): lines.append("  protection: current — last snapshot \(formatter.string(from: date))")
     case .overdue(let date, let hours): lines.append("  protection: OVERDUE — last snapshot \(formatter.string(from: date)) (\(hours) h ago)")
@@ -383,6 +391,48 @@ func main() async -> Int32 {
             configuration.jobs.removeAll { $0.id == id }
             try paths.saveConfiguration(configuration)
             print("Removed job \(id). Its repository, snapshots, and password file were not deleted.")
+            return 0
+
+        case "set-size-limit":
+            let args = try Arguments(rest, valueOptions: ["--job", "--gb"])
+            let id = try args.require("--job")
+            guard let index = configuration.jobs.firstIndex(where: { $0.id == id }) else {
+                throw BackupError.invalidConfiguration("no job named \(id)")
+            }
+            let raw = try args.require("--gb")
+            if raw.lowercased() == "none" {
+                configuration.jobs[index].sizeLimitBytes = nil
+            } else {
+                guard let gigabytes = Double(raw), gigabytes > 0 else { throw BackupError.invalidConfiguration("--gb takes a positive number or none") }
+                configuration.jobs[index].sizeLimitBytes = Int64(gigabytes * 1_000_000_000)
+            }
+            try paths.saveConfiguration(configuration)
+            print(configuration.jobs[index].sizeLimitBytes.map { "\(id): the repository is kept under \(ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)) after each successful backup; run size-limit-preview to see what that removes." }
+                  ?? "\(id): no local size limit.")
+            return 0
+
+        case "size-limit-preview":
+            let args = try Arguments(rest, valueOptions: ["--job"])
+            let job = try runner.job(try args.require("--job"))
+            let preview = try await runner.sizeRetentionPreview(job)
+            let fmt = { (bytes: Int64) in ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+            print("Repository: \(fmt(preview.size)). Limit: \(preview.limit.map(fmt) ?? "none").")
+            if !preview.reporting {
+                print("Home Services Backups limit: not checked (reporting is off for this job).")
+            } else if let allocation = preview.allocation {
+                print("Home Services Backups limit: \(allocation.limitBytes.map(fmt) ?? "none set"); all backups on the Pi use \(allocation.usedBytes.map(fmt) ?? "unknown").")
+            } else {
+                print("Home Services Backups limit: unavailable (older server or unreachable); only a local limit applies.")
+            }
+            if preview.plan.forget.isEmpty {
+                print("Nothing would be removed.")
+            } else {
+                print("The first cleanup round would remove \(preview.plan.forget.count) oldest snapshot(s), then prune and measure again:")
+                for snapshot in preview.plan.forget {
+                    print("  \(snapshot.shortID ?? String(snapshot.id.prefix(8)))  \(ISO8601DateFormatter().string(from: snapshot.time))  \((snapshot.tags ?? []).joined(separator: ","))")
+                }
+            }
+            print("Always kept (newest of each series): \(preview.plan.protected.count) snapshot(s).")
             return 0
 
         case "retention-preview":

@@ -1,6 +1,7 @@
 import FileCore
 import FileCoreSMB
 import Foundation
+import Network
 import XCTest
 
 /// Runs against a live SMB server described by FB_SMB_TEST_* variables, e.g.
@@ -192,6 +193,31 @@ final class SMBProviderIntegrationTests: XCTestCase {
         }
     }
 
+    /// Something accepts the connection but no SMB server answers (still starting, or an empty port
+    /// forward): that is "try again", never "wrong password".
+    func testServerThatIsNotReadyIsTransient() async throws {
+        let listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: .global())
+            connection.cancel()
+        }
+        let ready = expectation(description: "listening")
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+        listener.start(queue: .global())
+        defer { listener.cancel() }
+        await fulfillment(of: [ready], timeout: 5)
+        var starting = configuration!
+        starting.host = "127.0.0.1"
+        starting.port = listener.port.map { Int($0.rawValue) }
+        starting.timeout = 5
+        do {
+            try await SMBProvider(configuration: starting).connect()
+            XCTFail("connect must fail")
+        } catch let error as FileCoreError {
+            XCTAssertTrue(error.isTransient, "\(error)")
+        }
+    }
+
     func testMissingShareAndRootAreReported() async throws {
         var badShare = configuration!
         badShare.share = "NoSuchShare"
@@ -282,6 +308,121 @@ final class SMBProviderIntegrationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(item?.attempts ?? 0, 2, "the stall forced at least one retry")
         let read = try await provider.read(RemotePath("stall.bin"), offset: 0, length: data.count + 1)
         XCTAssertEqual(read, data)
+    }
+
+    /// A server frozen in the middle of a download: the download goes on afterwards and the saved file is byte-identical.
+    func testDownloadSurvivesServerStall() async throws {
+        try await interruptedDownload(break: ["pause"], restore: ["unpause"])
+    }
+
+    /// A server restarted in the middle of a download.
+    func testDownloadSurvivesServerRestart() async throws {
+        try await interruptedDownload(break: ["stop", "-t", "0"], restore: ["start"])
+    }
+
+    /// A server restarted in the middle of an upload: the queue reconnects, resumes and the server's copy is byte-identical.
+    func testUploadSurvivesServerRestart() async throws {
+        guard let container = ProcessInfo.processInfo.environment["FB_SMB_TEST_CONTAINER"] else { throw XCTSkip("FB_SMB_TEST_CONTAINER not set") }
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("smb-restart-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let data = Data((0..<8_000_000).map { UInt8(truncatingIfNeeded: $0 &* 17) })
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        try data.write(to: temp.appendingPathComponent("restart.bin"))
+        let staging = StagingArea(root: temp.appendingPathComponent("staging"), volumeReserveBytes: 0)
+        let jobID = UUID()
+        let staged = try staging.stage(files: [temp.appendingPathComponent("restart.bin")], jobID: jobID)
+        var scoped = configuration!
+        scoped.root = scratch
+        scoped.timeout = 4
+        let factory = scoped
+        let queue = TransferQueue(store: TransferStore(url: temp.appendingPathComponent("t.json")), staging: staging) { _ in SMBProvider(configuration: factory) }
+        await queue.setChunkSize(256 * 1024)
+        await queue.setRetryDelays([.seconds(3), .seconds(3), .seconds(5), .seconds(5)])
+        let interrupted = StallFlag()
+        await queue.setAfterChunk { _, offset in
+            if offset >= 2 << 20, interrupted.claim() {
+                Self.docker(["stop", "-t", "0", container])
+                Task.detached {
+                    try? await Task.sleep(for: .seconds(5))
+                    Self.docker(["start", container])
+                }
+            }
+        }
+        await queue.enqueue(TransferJob(id: jobID, connectionID: UUID(), connectionName: "Samba", destination: .root, rootFolderName: nil,
+                                        directories: [], items: staged.items, verifyContents: true))
+        await queue.waitUntilIdle()
+        let item = await queue.jobs.first?.items.first
+        XCTAssertEqual(item?.state, .complete, item?.lastError ?? "")
+        await provider.disconnect()
+        try await provider.connect()
+        let read = try await provider.read(RemotePath("restart.bin"), offset: 0, length: data.count + 1)
+        XCTAssertEqual(read, data)
+        let names = try await provider.list(.root).map(\.name)
+        XCTAssertEqual(names, ["restart.bin"], "no temporary file left on the server")
+    }
+
+    /// A real refusal by a healthy server is still "Permission denied", not a lost connection.
+    func testServerRefusalIsPermissionDenied() async throws {
+        guard let container = ProcessInfo.processInfo.environment["FB_SMB_TEST_CONTAINER"] else { throw XCTSkip("FB_SMB_TEST_CONTAINER not set") }
+        try await provider.writeChunk(Data("secret".utf8), to: RemotePath("locked.txt"), at: 0)
+        let path = try "/shared/\(XCTUnwrap(scratch))/locked.txt"
+        Self.docker(["exec", container, "chown", "root:root", path])
+        Self.docker(["exec", container, "chmod", "000", path])
+        defer { Self.docker(["exec", container, "chmod", "777", path]) }
+        do {
+            _ = try await provider.read(RemotePath("locked.txt"), offset: 0, length: 6)
+            XCTFail("the server should refuse")
+        } catch FileCoreError.permissionDenied {}
+    }
+
+    private static func docker(_ arguments: [String]) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/local/bin/docker")
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        try? process.run()
+        process.waitUntilExit()
+    }
+
+    private func interruptedDownload(break breakArguments: [String], restore: [String]) async throws {
+        guard let container = ProcessInfo.processInfo.environment["FB_SMB_TEST_CONTAINER"] else {
+            throw XCTSkip("FB_SMB_TEST_CONTAINER not set")
+        }
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("smb-download-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let data = Data((0..<8_000_000).map { UInt8(truncatingIfNeeded: ($0 &* 31) ^ ($0 >> 11)) })
+        for offset in stride(from: 0, to: data.count, by: 1 << 20) {
+            try await provider.writeChunk(Data(data[offset..<min(offset + 1 << 20, data.count)]), to: RemotePath("big.bin"), at: Int64(offset))
+        }
+        var scoped = configuration!
+        scoped.root = scratch
+        scoped.timeout = 4
+        let factory = scoped
+        let downloads = temp.appendingPathComponent("Downloads", isDirectory: true)
+        let queue = DownloadQueue(storeURL: temp.appendingPathComponent("d.json"), documentsDirectory: temp) { _ in SMBProvider(configuration: factory) }
+        await queue.setChunkSize(256 * 1024)
+        await queue.setRetryDelays([.seconds(3), .seconds(3), .seconds(5), .seconds(5)])
+        await queue.setLocalReserve(0)
+        let interrupted = StallFlag()
+        await queue.setAfterChunk { _, offset in
+            if offset >= 2 << 20, interrupted.claim() {
+                Self.docker(breakArguments + [container])
+                Task.detached {
+                    try? await Task.sleep(for: .seconds(9))
+                    Self.docker(restore + [container])
+                }
+            }
+        }
+        await queue.enqueue(DownloadJob(connectionID: UUID(), connectionName: "Samba", source: try RemotePath("big.bin"), isFolder: false,
+                                        destination: .documents("Downloads")))
+        await queue.waitUntilIdle()
+        Self.docker(restore + [container])
+        let item = await queue.jobs.first?.items.first
+        XCTAssertEqual(item?.state, .complete, item?.lastError ?? "")
+        XCTAssertEqual(try Data(contentsOf: downloads.appendingPathComponent("big.bin")), data)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: downloads.path).filter { $0 != "big.bin" }, [], "no partial file left")
+        // The shared provider's connection died with the server; tearDown opens its own.
+        await provider.disconnect()
     }
 }
 

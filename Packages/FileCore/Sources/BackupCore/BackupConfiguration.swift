@@ -49,6 +49,11 @@ public struct BackupJobConfiguration: Codable, Hashable, Sendable, Identifiable 
     /// Skip folders containing a file with one of these names (restic
     /// `--exclude-if-present`), e.g. a `.nobackup` marker.
     public var excludeIfPresent: [String] = []
+    /// Local cap on this job's repository size. When set (or when Home
+    /// Services reports a Backups allocation), the oldest snapshots are
+    /// removed after a successful run until the repository fits; the newest
+    /// snapshot of every series is always kept. nil: no size rule.
+    public var sizeLimitBytes: Int64?
 
     public init(
         id: String, name: String, sourcePath: String, destination: BackupDestination, password: PasswordSource,
@@ -67,7 +72,7 @@ public struct BackupJobConfiguration: Codable, Hashable, Sendable, Identifiable 
 
     enum CodingKeys: String, CodingKey {
         case id, name, sourcePath, destination, password, schedule, excludes, tags, enabled, allowMeteredNetworks
-        case excludeCaches, excludeIfPresent
+        case excludeCaches, excludeIfPresent, sizeLimitBytes
     }
 
     public init(from decoder: any Decoder) throws {
@@ -84,6 +89,7 @@ public struct BackupJobConfiguration: Codable, Hashable, Sendable, Identifiable 
         allowMeteredNetworks = try c.decodeIfPresent(Bool.self, forKey: .allowMeteredNetworks) ?? false
         excludeCaches = try c.decodeIfPresent(Bool.self, forKey: .excludeCaches) ?? false
         excludeIfPresent = try c.decodeIfPresent([String].self, forKey: .excludeIfPresent) ?? []
+        sizeLimitBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeLimitBytes)
     }
 
     /// IDs become file names and restic tags, so they are deliberately narrow.

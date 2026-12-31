@@ -96,6 +96,32 @@ public final class StagingArea: @unchecked Sendable {
         return StagedImport(rootFolderName: nil, directories: [], items: items, skippedSymbolicLinks: 0)
     }
 
+    /// Stages files under explicit manifest paths ("2024/05/IMG_0001.HEIC"),
+    /// for backups that keep their own folder layout. Returns the folders
+    /// those paths need, for the job's `directories`.
+    public func stage(entries: [(url: URL, relativePath: String)], jobID: UUID) throws -> StagedImport {
+        var files: [(URL, String, Int64)] = []
+        var directories = Set<String>()
+        var used = Set<String>()
+        for (url, path) in entries {
+            var components = path.precomposedStringWithCanonicalMapping.split(separator: "/").map(String.init)
+            guard let name = components.popLast() else { continue }
+            for component in components + [name] { try RemotePath.validate(name: component) }
+            var unique = (components + [name]).joined(separator: "/")
+            var attempt = 2
+            while used.contains(unique) {
+                unique = (components + [CollisionNaming.candidate(for: name, attempt: attempt)]).joined(separator: "/")
+                attempt += 1
+            }
+            used.insert(unique)
+            for depth in components.indices { directories.insert(components[...depth].joined(separator: "/")) }
+            let size = try withAccess(url) { Int64(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) }
+            files.append((url, unique, size))
+        }
+        let items = try copy(files, jobID: jobID)
+        return StagedImport(rootFolderName: nil, directories: directories.sorted(), items: items, skippedSymbolicLinks: 0)
+    }
+
     public func removeJob(_ jobID: UUID) {
         try? FileManager.default.removeItem(at: root.appendingPathComponent(jobID.uuidString, isDirectory: true))
     }

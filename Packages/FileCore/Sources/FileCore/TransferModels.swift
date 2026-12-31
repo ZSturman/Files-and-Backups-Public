@@ -128,6 +128,16 @@ public struct TransferJob: Identifiable, Codable, Hashable, Sendable {
         return .failed
     }
 
+    /// True while the job is running or will resume without user action
+    /// (queued, transferring, verifying, or paused by the system or network).
+    public var isUnfinished: Bool {
+        switch state {
+        case .queued, .transferring, .verifying: return true
+        case .paused: return pauseReason != .user
+        case .complete, .failed, .cancelled: return false
+        }
+    }
+
     /// True when the queue may pick this job up without user action.
     public var isRunnable: Bool {
         !cancelled && pauseReason == nil && failureReason == nil

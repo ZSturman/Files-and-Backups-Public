@@ -1,0 +1,48 @@
+# Installs the published Mac release on a clean machine: checksum, signature, notarization,
+# Gatekeeper and launch, from the direct download and from Homebrew. Run it by hand after a release.
+name: Verify release
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Download, check and launch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view --repo "$GITHUB_REPOSITORY" --json tagName,body,assets > r.json
+          url=$(jq -r '.assets[] | select(.name|endswith("-mac.zip")) | .url' r.json)
+          want=$(jq -r .body r.json | grep -oE '[0-9a-f]{64}' | head -1)
+          curl -fsSL -o app.zip "$url"
+          echo "$want  app.zip" | shasum -a 256 -c -
+          # Mark it as downloaded from the internet, so that Gatekeeper checks it as for a person.
+          ditto -x -k app.zip out
+          xattr -r -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "out/FilesBackups.app"
+          codesign --verify --deep --strict "out/FilesBackups.app"
+          xcrun stapler validate "out/FilesBackups.app"
+          spctl --assess --type execute --verbose=2 "out/FilesBackups.app"
+      - name: Install with Homebrew and launch
+        run: |
+          set -euo pipefail
+          brew install --cask zsturman/tap/files-and-backups
+          app="/Applications/FilesBackups.app"
+          spctl --assess --type execute --verbose=2 "$app"
+          open "$app"; sleep 20
+          pgrep -fl "$app/Contents/MacOS/"
+          ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i "FilesBackups" && exit 1 || true
+          screencapture -x screen.png || true
+          osascript -e 'quit app "FilesBackups"' || true
+          brew uninstall --cask files-and-backups
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screen-${{ matrix.os }}
+          path: screen.png
+          if-no-files-found: ignore

@@ -49,7 +49,7 @@ public final class StatusReporter: @unchecked Sendable {
         }
     }
 
-    private func call(_ method: String, _ path: String, json: [String: Any], idempotencyKey: String? = nil) async throws -> [String: Any] {
+    func call(_ method: String, _ path: String, json: [String: Any], idempotencyKey: String? = nil) async throws -> [String: Any] {
         guard let url = URL(string: configuration.baseURL)?.appendingPathComponent("api/v1/" + path), url.scheme == "https" else {
             throw BackupError.invalidConfiguration("Home Services reporting requires an https URL")
         }

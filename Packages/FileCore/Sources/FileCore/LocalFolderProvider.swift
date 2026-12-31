@@ -1,7 +1,6 @@
 import Foundation
 
-/// A user-selected folder or disk on this Mac (or any local directory in
-/// tests). Paths that resolve outside the folder through links are refused.
+/// A user-selected folder or connected disk on this device. Paths that resolve outside the folder through links are refused.
 public final class LocalFolderProvider: ByteStorageProvider, @unchecked Sendable {
     private let rootURL: URL
     private let bookmark: Data?
@@ -19,7 +18,7 @@ public final class LocalFolderProvider: ByteStorageProvider, @unchecked Sendable
             rename: .supported, permanentDelete: .supported,
             restorableTrash: .unsupported("deletes from a selected folder are permanent in this app"),
             capacity: .supported, resumableUpload: .supported, bestVerification: .sha256Readback,
-            backgroundTransfers: .unsupported("transfers run while the app is open"),
+            backgroundTransfers: .transfersByApp(pausedReason: "transfers run while the app is open"),
             versionedBackups: .unsupported("use the Mac backup companion for versioned backups")
         )
     }
@@ -113,7 +112,14 @@ public final class LocalFolderProvider: ByteStorageProvider, @unchecked Sendable
         let to = try url(for: destination)
         // RENAME_EXCL: fail instead of replacing an existing destination.
         if renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) != 0 {
-            throw posixError(errno, path: errno == EEXIST ? destination : source)
+            let code = errno
+            guard code == ENOTSUP || code == EOPNOTSUPP || code == EINVAL else {
+                throw posixError(code, path: code == EEXIST ? destination : source)
+            }
+            // exFAT and FAT disks (most USB drives) cannot rename exclusively.
+            // moveItem refuses an existing destination too, checked just before the move.
+            if FileManager.default.fileExists(atPath: to.path) { throw FileCoreError.alreadyExists(destination) }
+            do { try FileManager.default.moveItem(at: from, to: to) } catch { throw map(error, path: destination) }
         }
     }
 

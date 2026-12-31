@@ -18,11 +18,11 @@ export TEST_RUNNER_FB_SMB_TEST_SHARE="$FB_SMB_TEST_SHARE"
 export TEST_RUNNER_FB_SMB_TEST_USER="$FB_SMB_TEST_USER"
 export TEST_RUNNER_FB_SMB_TEST_PASSWORD="$FB_SMB_TEST_PASSWORD"
 export TEST_RUNNER_FB_SMB_TEST_ROOT="$ROOT"
-rm -rf ".build/ui-results.xcresult"
+mkdir -p build && rm -rf build/SimulatorUI.xcresult
 xcodebuild test -project FilesBackups.xcodeproj -scheme FilesBackups \
   -destination "platform=iOS Simulator,name=$SIMULATOR" \
   -only-testing:FilesBackupsUITests/AddStorageFlowTests \
-  -derivedDataPath .build/DerivedData -resultBundlePath .build/ui-results.xcresult \
+  -derivedDataPath build/DerivedData-ios -resultBundlePath build/SimulatorUI.xcresult \
   CODE_SIGNING_ALLOWED=NO 2>&1 | grep -E "Test Case|error:|\*\* TEST" || true
 
 echo "Server-side SHA-256 of uploaded files:"

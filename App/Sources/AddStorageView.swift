@@ -9,6 +9,7 @@ struct AddStorageView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let existing: ConnectionProfile?
+    var prefill: StoragePrefill? = nil
 
     @State private var kind: ProviderKind = .smb
     @State private var name = ""
@@ -36,13 +37,7 @@ struct AddStorageView: View {
         case failure(String)
     }
 
-    private var availableKinds: [ProviderKind] {
-        #if os(macOS)
-        return ProviderKind.allCases
-        #else
-        return ProviderKind.allCases.filter { $0 != .localFolder }
-        #endif
-    }
+    private var availableKinds: [ProviderKind] { ProviderKind.allCases }
 
     var body: some View {
         NavigationStack {
@@ -95,7 +90,7 @@ struct AddStorageView: View {
             .formStyle(.grouped)
             .scrollDismissesKeyboard(.interactively)
             }
-            .navigationTitle(existing == nil ? "Add Storage" : "Edit Storage")
+            .navigationTitle(existing == nil ? "Add a Location" : "Edit Location")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -133,7 +128,7 @@ struct AddStorageView: View {
     private var smbFields: some View {
         Group {
             Section("Server") {
-                TextField("Host", text: $host, prompt: Text("192.168.1.20, studio.local, or host.example.net"))
+                TextField("Host", text: $host, prompt: Text("192.168.1.20, studio.local, or pc.tailnet.ts.net"))
                     .textContentType(.URL)
                     .autocorrectionDisabled()
                     #if os(iOS)
@@ -191,14 +186,14 @@ struct AddStorageView: View {
             } header: {
                 Text("Share")
             } footer: {
-                Text("This connection can only reach files inside the chosen share and folder. SMB1 is never used.")
+                Text("To browse the entire drive, choose the share that starts at the drive’s root and leave Folder inside share blank. Only files your SMB account can access will appear.")
             }
         }
     }
 
     private var homeServicesFields: some View {
         Section {
-            TextField("https://host.example.net:8443", text: $baseURL)
+            TextField("https://home.tailnet.ts.net:8443", text: $baseURL)
                 .autocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
@@ -209,7 +204,7 @@ struct AddStorageView: View {
         } header: {
             Text("Home Services")
         } footer: {
-            Text("Home Services contract v1. Use a token created with the files-backups preset. Deletes go to its 7-day managed Trash.")
+            Text("Use an app token created on your Home Services server with the files-backups preset. Deletes go to its 7-day managed Trash.")
         }
     }
 
@@ -245,7 +240,7 @@ struct AddStorageView: View {
     private var sftpFields: some View {
         Group {
             Section("Server") {
-                TextField("Host", text: $host, prompt: Text("pi.local or host.example.net"))
+                TextField("Host", text: $host, prompt: Text("pi.local or host.tailnet.ts.net"))
                     .autocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
@@ -284,8 +279,13 @@ struct AddStorageView: View {
     private var localFolderFields: some View {
         Section {
             Button(folderName ?? "Choose Folder or Disk…") { choosingFolder = true }
+                .accessibilityIdentifier("chooseFolder")
         } footer: {
+            #if os(macOS)
             Text("Access is limited to the folder you choose. An external disk must be connected to browse or upload.")
+            #else
+            Text("Choose a folder in Files, such as one on this device, in iCloud Drive or on a connected USB drive. Access is limited to that folder. A USB drive must be connected to browse or upload.")
+            #endif
         }
     }
 
@@ -345,6 +345,17 @@ struct AddStorageView: View {
 
     private func load() {
         guard let existing else {
+            if let prefill {
+                kind = prefill.kind
+                name = prefill.name
+                host = prefill.host
+                port = prefill.port.map(String.init) ?? ""
+                baseURL = prefill.baseURL
+                share = prefill.share
+                username = prefill.username
+                domain = prefill.domain
+                requireEncryption = prefill.requireEncryption
+            }
             prefillForUITests()
             return
         }
@@ -442,9 +453,11 @@ struct AddStorageView: View {
         #else
         bookmark = try? url.bookmarkData()
         #endif
-        folderName = url.lastPathComponent
+        // The name Finder and Files show, which differs for an app's own folder.
+        let shown = (try? url.resourceValues(forKeys: [.localizedNameKey]))?.localizedName ?? url.lastPathComponent
+        folderName = shown
         rootPath = url.lastPathComponent
-        if name.isEmpty { name = url.lastPathComponent }
+        if name.isEmpty { name = shown == "Documents" && url.path.contains("/Containers/Data/Application/") ? "Files & Backups" : shown }
     }
 
     private func save() {

@@ -227,6 +227,16 @@ public actor TransferQueue {
         kick()
     }
 
+    /// Tries again the transfers that gave up because the server was away. Called every minute while the
+    /// app is open, so a server that returns is noticed without the user. Transfers the user paused stay paused.
+    public func retryLostConnections() {
+        let lost = jobs.indices.filter { jobs[$0].pauseReason == .connectionLost }
+        guard !lost.isEmpty else { return }
+        for index in lost { jobs[index].pauseReason = nil }
+        persist()
+        kick()
+    }
+
     public func start() { kick() }
 
     /// Waits until no runnable work remains (tests and command-line use).
@@ -379,10 +389,11 @@ public actor TransferQueue {
                 try await uploadItem(jobID: jobID, itemID: itemID, provider: provider)
             } catch let error as FileCoreError {
                 switch error {
-                case .cancelled, .unreachable, .protocolError, .authenticationFailed, .insufficientSpace, .missingCredential:
+                case .cancelled, .unreachable, .protocolError, .authenticationFailed, .insufficientSpace, .allocationExceeded, .missingCredential:
                     // Connection-wide problems stop the job rather than
                     // failing every remaining file the same way.
                     if case .insufficientSpace = error { setItemFailed(jobID, itemID, error) }
+                    if case .allocationExceeded = error { setItemFailed(jobID, itemID, error) }
                     if case .authenticationFailed = error { setItemFailed(jobID, itemID, error) }
                     throw error
                 default:

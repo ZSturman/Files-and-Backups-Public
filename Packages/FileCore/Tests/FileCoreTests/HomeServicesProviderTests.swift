@@ -216,7 +216,7 @@ final class HomeServicesProviderTests: XCTestCase {
     }
 
     private func provider(token: String = "test-token") throws -> HomeServicesProvider {
-        try HomeServicesProvider(baseURL: URL(string: "https://host.example.net")!, token: token, session: session)
+        try HomeServicesProvider(baseURL: URL(string: "https://home.example.ts.net")!, token: token, session: session)
     }
 
     func testRequiresHTTPS() {
