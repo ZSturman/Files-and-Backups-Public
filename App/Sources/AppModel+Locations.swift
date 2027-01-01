@@ -15,7 +15,9 @@ struct LocationSummary {
     var usage: StorageUsage?
     var lastBackup: BackupMoment?
     var backupSeriesCount = 0
+    /// In plain words, with the exact error kept for Details.
     var problem: String?
+    var technical: String?
     var supportsAllocations = false
     var checkedAt = Date()
 }
@@ -41,7 +43,7 @@ extension AppModel {
 
     func refreshSummaries() async {
         await withTaskGroup(of: (UUID, LocationSummary).self) { group in
-            for connection in connections {
+            for connection in places {
                 group.addTask { @MainActor in (connection.id, await self.loadSummary(connection)) }
             }
             for await (id, summary) in group where connections.contains(where: { $0.id == id }) {
@@ -78,7 +80,8 @@ extension AppModel {
                 summary.usage = StorageUsage(capacity: capacity)
             }
         } catch {
-            summary.problem = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            summary.problem = Friendly.message(error, place: connection.name)
+            summary.technical = Friendly.technical(error)
         }
         #if os(macOS)
         moments += macCompanionMoments(for: connection)

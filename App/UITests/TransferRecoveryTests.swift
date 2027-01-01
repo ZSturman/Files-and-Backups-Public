@@ -41,17 +41,18 @@ final class TransferRecoveryTests: XCTestCase {
     /// Asks for the cut once bytes move, then watches until the transfer ends.
     private func interrupt(_ app: XCUIApplication, _ kind: String, state: XCUIElement, bytes: XCUIElement) {
         XCTAssertTrue(state.waitForExistence(timeout: 60), "\(kind) listed")
+        let moving = kind == "upload" ? "Uploading" : "Downloading"
         let started = Date()
-        while Date().timeIntervalSince(started) < 120, !(state.label == "Transferring" && !bytes.label.hasPrefix("Zero")) { usleep(200_000) }
-        XCTAssertEqual(state.label, "Transferring", "\(kind) moves before the cut")
+        while Date().timeIntervalSince(started) < 120, !(state.label == moving && !bytes.label.hasPrefix("Zero")) { usleep(200_000) }
+        XCTAssertEqual(state.label, moving, "\(kind) moves before the cut")
         say("cut \(kind) at \(bytes.label)")
         var last = "", interrupted = false
         let deadline = Date().addingTimeInterval(300)
         while Date() < deadline {
             let now = state.label
             if now != last { say("\(kind): \(now), \(bytes.label)"); last = now }
-            if now == "Queued" || now.hasPrefix("Paused") { interrupted = true }
-            if now == "Complete" || now == "Failed" { break }
+            if now == "Waiting" || now.hasPrefix("Paused") { interrupted = true }
+            if now == "Complete" || now.hasPrefix("Failed") { break }
             usleep(400_000)
         }
         XCTAssertTrue(interrupted, "\(kind) was really interrupted")
@@ -68,7 +69,7 @@ final class TransferRecoveryTests: XCTestCase {
         interrupt(app, "upload", state: app.staticTexts["jobState"].firstMatch, bytes: app.staticTexts["uploadBytes"].firstMatch)
         say("check upload"); sleep(5)
 
-        openTab(app, "Locations")
+        openTab(app, "Files")
         openLocation(app)
         let folder = app.buttons["item-FB Acceptance"].firstMatch
         XCTAssertTrue(folder.waitForExistence(timeout: 30))

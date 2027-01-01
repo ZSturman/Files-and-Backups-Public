@@ -323,11 +323,17 @@ struct AddStorageView: View {
         return nil
     }
 
+    /// https, or plain http to this device itself (the provider's own rule).
+    private var isSafeServerAddress: Bool {
+        guard let url = URL(string: baseURL) else { return false }
+        return url.scheme == "https" || (url.scheme == "http" && ["127.0.0.1", "localhost"].contains(url.host ?? ""))
+    }
+
     private var isComplete: Bool {
         guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
         switch kind {
         case .smb: return !host.isEmpty && !share.isEmpty && !username.isEmpty && effectiveSecret != nil && (port.isEmpty || Int(port) != nil)
-        case .homeServices: return URL(string: baseURL)?.scheme == "https" && effectiveSecret != nil
+        case .homeServices: return isSafeServerAddress && effectiveSecret != nil
         case .webDAV: return URL(string: baseURL)?.scheme == "https" && !username.isEmpty && effectiveSecret != nil
         case .localFolder: return bookmark != nil
         case .sftp: return !host.isEmpty && !username.isEmpty && effectiveSecret != nil && pinnedHostKey != nil && (port.isEmpty || Int(port) != nil)

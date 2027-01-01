@@ -3,7 +3,7 @@ import XCTest
 /// Physical-device flow against the live Home Services server, confined to a
 /// disposable folder created by scripts/run-device-hs-tests.sh: add storage,
 /// upload, browse, preview (download), rename, move, Trash and restore, and
-/// the Backups tab's protection and snapshot browsing.
+/// the Backups tab and the files in a saved version.
 final class DeviceHomeServicesTests: XCTestCase {
     override func setUp() { startInPortraitOnPhone() }
 
@@ -108,7 +108,7 @@ final class DeviceHomeServicesTests: XCTestCase {
         XCTAssertTrue(app.buttons["Move to Trash"].waitForExistence(timeout: 5))
         app.buttons["Move to Trash"].tap()
         XCTAssertTrue(app.buttons["item-Day 2"].waitForNonExistence(timeout: 20), "trashed")
-        app.buttons["browserAdd"].tap()
+        app.buttons["browserMore"].tap()
         app.buttons["openTrash"].tap()
         let restore = app.buttons["restore-Day 2"]
         XCTAssertTrue(restore.waitForExistence(timeout: 20), "item listed in Trash")
@@ -119,18 +119,20 @@ final class DeviceHomeServicesTests: XCTestCase {
         XCTAssertTrue(app.buttons["item-Day 2"].waitForExistence(timeout: 20), "restored")
         capture(app, "hs-after-restore")
 
-        // Backups tab: server-side protection and snapshot browsing.
+        // Backups: what the server keeps, and the files inside a saved version.
         openTab(app, "Backups")
-        let browse = app.buttons.containing(NSPredicate(format: "label BEGINSWITH 'Browse snapshots'")).firstMatch
-        XCTAssertTrue(waitRevealing(browse, in: app, timeout: 30), "snapshot browser link")
+        let backup = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'backup-'")).firstMatch
+        XCTAssertTrue(backup.waitForExistence(timeout: 40), "the server’s backups are listed")
         capture(app, "hs-backups")
-        browse.tap()
-        XCTAssertTrue(app.navigationBars["Snapshots"].waitForExistence(timeout: 20))
-        let firstSnapshot = app.cells.firstMatch
-        XCTAssertTrue(firstSnapshot.waitForExistence(timeout: 30), "at least one snapshot")
-        firstSnapshot.tap()
-        XCTAssertTrue(app.cells.firstMatch.waitForExistence(timeout: 30), "snapshot contents listed")
-        capture(app, "hs-snapshot-browser")
+        backup.tap()
+        XCTAssertTrue(waitRevealing(app.buttons["restoreFiles"], in: app, timeout: 20))
+        app.buttons["restoreFiles"].tap()
+        let version = app.buttons["version"].firstMatch
+        XCTAssertTrue(version.waitForExistence(timeout: 60), "at least one saved version")
+        version.tap()
+        let file = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'check-'")).firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 60), "the files in that version are listed")
+        capture(app, "hs-saved-version")
     }
 }
 

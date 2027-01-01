@@ -38,84 +38,269 @@ public final class BackupRunner: @unchecked Sendable {
     /// Network cost source; overridable in tests.
     public var networkCost: @Sendable () -> NetworkCost.Snapshot? = { NetworkCost.current() }
 
+    /// Picks up configuration edits (a new job, another time) made while a
+    /// long tick is running. Set by the command-line tool; nil in tests that
+    /// pass their configuration directly.
+    public var reloadConfiguration: (() -> AgentConfiguration?)?
+
+    /// One pass over every job. Jobs that are due are all marked as queued
+    /// before the first one starts, then run one after another, oldest slot
+    /// first. The schedule is looked at again after each run, so a job that
+    /// became due meanwhile (however long ago) runs in the same tick.
+    /// Integrity checks come last: they must never hold up a backup.
     public func tick(systemEvent: Date?) async {
+        try? paths.prepare()
+        // launchd never starts two ticks, but a person can run one by hand.
+        guard let tickLock = try? JobLock(url: paths.tickLockFile) else { return }
+        defer { tickLock.release() }
+        var agent = paths.loadAgentState() ?? AgentState()
+        agent.lastTickAt = now()
+        agent.version = AgentState.currentVersion
+        paths.saveAgentState(agent)
+
+        recoverInterruptedRuns()
+        var attempted: Set<String> = []
+        var checked: Set<BackupDestination> = []
+        while true {
+            if let fresh = reloadConfiguration?() { configuration = fresh }
+            let due = planDueJobs(systemEvent: systemEvent, skipping: attempted)
+            guard let next = due.first else {
+                if await checkOneRepositoryIfDue(skipping: &checked) { continue }
+                break
+            }
+            attempted.insert(next.job.id)
+            logger.log("job \(next.job.id): starting \(next.reason.rawValue) run\(next.lateBy >= Scheduler.slotGrace ? " \(Int(next.lateBy / 60)) min after its time" : "")")
+            _ = try? await run(next.job, reason: next.reason, scheduler: next.scheduler, lateBy: next.lateBy)
+            agent = paths.loadAgentState() ?? agent
+            agent.lastTickAt = now()
+            paths.saveAgentState(agent)
+        }
+        agent = paths.loadAgentState() ?? agent
+        agent.lastTickAt = now()
+        agent.activity = nil
+        paths.saveAgentState(agent)
+    }
+
+    struct DueJob {
+        var job: BackupJobConfiguration
+        var reason: RunReason
+        var slot: Date
+        /// Saved only when the run starts, so a job that is still waiting when
+        /// the process dies stays due.
+        var scheduler: SchedulerState
+        var lateBy: TimeInterval
+    }
+
+    /// Evaluates every enabled job and records what each is waiting for.
+    func planDueJobs(systemEvent: Date?, skipping attempted: Set<String>) -> [DueJob] {
         let cost = configuration.jobs.contains(where: { $0.enabled && !$0.allowMeteredNetworks }) ? networkCost() : nil
-        for job in configuration.jobs where job.enabled {
+        // Several jobs usually share one destination: ask once per pass.
+        var reachable: [BackupDestination: Bool] = [:]
+        var due: [DueJob] = []
+        for job in configuration.jobs where job.enabled && !attempted.contains(job.id) {
+            guard !isLocked(job) else { continue } // a manual run or a restore is using it
             var status = statusStore.load(job).normalized(now: now())
-            if status.state == .running { continue }
             // Unattended runs wait for an unmetered network; scheduler state
-            // is left untouched so the run happens once the Mac is back on
-            // Wi-Fi/Ethernet (slot within its grace window, else catch-up).
-            if !job.allowMeteredNetworks, let cost, cost.metered {
-                let message = "Waiting for an unmetered network (\(cost.isExpensive ? "hotspot or cellular" : "Low Data Mode")). Run manually to back up now."
-                if status.message != message {
-                    status.message = message
-                    statusStore.save(status)
-                    logger.log("job \(job.id): skipped tick on a metered network")
+            // is left untouched, so the backup stays due until the Mac is back
+            // on Wi-Fi or Ethernet. A backup that is not due is not waiting,
+            // and a drive attached to this Mac needs no network.
+            if !job.allowMeteredNetworks, job.destination.usesNetwork, let cost, cost.metered {
+                let before = status
+                status.endWaiting()
+                status.queuedAt = nil
+                status.nextScheduledAt = job.schedule.nextSlot(after: now(), calendar: calendar)
+                let (decision, _) = Scheduler.decide(now: now(), schedule: job.schedule, state: status.scheduler,
+                                                     systemEvent: systemEvent, destinationAvailable: true, calendar: calendar)
+                if case .run = decision {
+                    status.message = JobStatus.meteredMessage + " (\(cost.isExpensive ? "hotspot or cellular" : "Low Data Mode")). Run manually to back up now."
+                    if before.message != status.message { logger.log("job \(job.id): due, waiting for an unmetered network") }
                 }
+                if status != before { statusStore.save(status) }
                 continue
             }
-            let available = (try? validateDestination(job)) != nil
+            let available = reachable[job.destination] ?? ((try? validateDestination(job)) != nil)
+            reachable[job.destination] = available
             let (decision, scheduler) = Scheduler.decide(
                 now: now(), schedule: job.schedule, state: status.scheduler,
                 systemEvent: systemEvent, destinationAvailable: available, calendar: calendar
             )
-            status.scheduler = scheduler
             status.nextScheduledAt = job.schedule.nextSlot(after: now(), calendar: calendar)
             switch decision {
             case .run(let reason, _):
-                statusStore.save(status)
-                logger.log("job \(job.id): starting \(reason.rawValue) run")
-                if (try? await run(job, reason: reason)) != nil {
-                    await weeklyCheckIfDue(job)
-                }
+                // Keep what was learned about the destination, not the start.
+                status.scheduler.destinationWasAvailable = scheduler.destinationWasAvailable
+                status.scheduler.lastReconnectAt = scheduler.lastReconnectAt
+                status.endWaiting()
+                if status.queuedAt == nil { status.queuedAt = now() }
+                let slot = job.schedule.mostRecentSlot(atOrBefore: now(), calendar: calendar)
+                due.append(DueJob(job: job, reason: reason, slot: slot, scheduler: scheduler,
+                                  lateBy: reason == .retry ? 0 : max(0, now().timeIntervalSince(slot))))
             case .waitForDestination:
+                status.scheduler = scheduler
+                status.queuedAt = nil
                 if status.state != .blocked || status.isWaiting {
                     status.state = .blocked
                     status.message = "Waiting for the backup destination to be connected."
                 }
-                statusStore.save(status)
             case .wait:
+                status.scheduler = scheduler
+                status.queuedAt = nil
                 status.endWaiting()
-                statusStore.save(status)
             }
+            statusStore.save(status)
+        }
+        return due.enumerated().sorted { ($0.element.slot, $0.offset) < ($1.element.slot, $1.offset) }.map(\.element)
+    }
+
+    /// A record that says "running" while nobody holds the job's lock belongs
+    /// to a process that died. Count it as one failure so it is retried.
+    func recoverInterruptedRuns() {
+        for job in configuration.jobs where !isLocked(job) {
+            var status = statusStore.load(job)
+            guard status.state == .running || status.state == .interrupted, let runID = status.runID,
+                  status.scheduler.lastInterruptedRunID != runID else { continue }
+            let stoppedAt = status.finishedAt ?? status.heartbeatAt ?? status.startedAt ?? now()
+            if status.state == .running {
+                status.state = .interrupted
+                status.message = Self.interruptedMessage
+                status.finishedAt = stoppedAt
+                status.pid = nil
+            }
+            status.scheduler = Scheduler.recordInterruption(runID: runID, reason: status.reason, at: stoppedAt, state: status.scheduler)
+            // Interrupted manual runs are noted once but never retried.
+            status.scheduler.lastInterruptedRunID = runID
+            status.addToHistory(RunRecord(startedAt: status.startedAt ?? stoppedAt, finishedAt: stoppedAt, reason: status.reason, state: .interrupted, message: status.message))
+            statusStore.save(status)
+            logger.log("job \(job.id): the previous run was interrupted")
         }
     }
 
-    /// Read-only integrity check at most once a week, after a successful
-    /// unattended backup (metadata plus a 2% sample of pack data).
+    static let interruptedMessage = "The backup stopped before it finished (the Mac shut down, or the backup process ended). Earlier backups are unaffected."
+
+    func isLocked(_ job: BackupJobConfiguration) -> Bool {
+        guard let lock = try? JobLock(url: paths.lockFile(for: job.id)) else { return true }
+        lock.release()
+        return false
+    }
+
+    /// Read-only integrity check at most once a week per repository
+    /// (metadata plus a 2% sample of pack data).
     public static let checkInterval: TimeInterval = 7 * 24 * 3600
 
-    func weeklyCheckIfDue(_ job: BackupJobConfiguration) async {
-        var status = statusStore.load(job)
-        if let last = status.lastCheckAt, now().timeIntervalSince(last) < Self.checkInterval { return }
-        logger.log("job \(job.id): starting weekly read-only integrity check")
-        do {
-            let output = try await check(job, readDataSubset: "2%")
-            let text = String(decoding: output, as: UTF8.self)
-            status = statusStore.load(job)
-            status.lastCheckAt = now()
-            status.lastCheckPassed = text.contains("no errors were found")
-            status.lastCheckMessage = status.lastCheckPassed == true ? "No errors found (2% of data read back)." : redact(String(text.suffix(400)), sourcePath: job.sourcePath)
-        } catch {
-            status = statusStore.load(job)
-            status.lastCheckAt = now()
-            status.lastCheckPassed = false
-            status.lastCheckMessage = redact((error as? LocalizedError)?.errorDescription ?? "\(error)", sourcePath: job.sourcePath)
+    /// Checks the first repository that is due and records the result for
+    /// every job that stores its backups there. Returns whether one ran.
+    func checkOneRepositoryIfDue(skipping checked: inout Set<BackupDestination>) async -> Bool {
+        let groups = Dictionary(grouping: configuration.jobs.filter(\.enabled), by: \.destination)
+        for job in configuration.jobs where job.enabled && !checked.contains(job.destination) {
+            guard let sharing = groups[job.destination], sharing.first?.id == job.id else { continue }
+            let statuses = sharing.map { statusStore.load($0) }
+            // Only after a backup, and only when none is waiting or blocked.
+            guard statuses.contains(where: { $0.state == .succeeded }), !statuses.contains(where: { $0.state == .blocked }) else { continue }
+            if let last = statuses.compactMap(\.lastCheckAt).max(), now().timeIntervalSince(last) < Self.checkInterval { continue }
+            if !job.allowMeteredNetworks, job.destination.usesNetwork, networkCost()?.metered == true { continue }
+            checked.insert(job.destination)
+            await weeklyCheck(job, recordingFor: sharing)
+            return true
         }
-        statusStore.save(status)
-        logger.log("job \(job.id): integrity check \(status.lastCheckPassed == true ? "passed" : "FAILED")")
+        return false
+    }
+
+    func weeklyCheck(_ job: BackupJobConfiguration, recordingFor sharing: [BackupJobConfiguration]) async {
+        logger.log("repository of job \(job.id): starting weekly read-only integrity check")
+        var agent = paths.loadAgentState() ?? AgentState()
+        agent.activity = "checking"
+        agent.activityStartedAt = now()
+        paths.saveAgentState(agent)
+        var passed = false
+        var message: String
+        do {
+            let lock = try await repositoryLock(for: job)
+            defer { lock.release() }
+            // An interrupted restic can leave a lock that would refuse the check.
+            _ = try? await removeStaleLocks(job)
+            let text = String(decoding: try await check(job, readDataSubset: "2%"), as: UTF8.self)
+            passed = text.contains("no errors were found")
+            message = passed ? "No errors found (2% of data read back)." : redact(String(text.suffix(400)), sourcePath: job.sourcePath)
+        } catch {
+            message = redact((error as? LocalizedError)?.errorDescription ?? "\(error)", sourcePath: job.sourcePath)
+        }
+        for member in sharing {
+            var status = statusStore.load(member)
+            status.lastCheckAt = now()
+            status.lastCheckPassed = passed
+            status.lastCheckMessage = message
+            statusStore.save(status)
+        }
+        agent = paths.loadAgentState() ?? agent
+        agent.activity = nil
+        agent.activityStartedAt = nil
+        paths.saveAgentState(agent)
+        logger.log("repository of job \(job.id): integrity check \(passed ? "passed" : "FAILED")")
+    }
+
+    /// How long a run waits for another run, check or cleanup on the same
+    /// repository before giving up.
+    public var repositoryWaitLimit: TimeInterval = 6 * 3600
+    public var repositoryPollInterval: TimeInterval = 5
+
+    /// One writer per repository across processes. Waiting is polled because
+    /// the holder can be another program (a manual run next to a scheduled one).
+    func repositoryLock(for job: BackupJobConfiguration, whileWaiting: () -> Void = {}) async throws -> JobLock {
+        try paths.prepare()
+        let url = paths.repositoryLockFile(for: job.destination)
+        let started = Date()
+        var announced = false
+        while true {
+            do {
+                return try JobLock(url: url)
+            } catch BackupError.alreadyRunning {
+                if !announced { whileWaiting(); announced = true }
+                guard Date().timeIntervalSince(started) < repositoryWaitLimit else {
+                    throw BackupError.repositoryBusy
+                }
+                if FileManager.default.fileExists(atPath: paths.cancelFile(for: job.id).path) { throw BackupError.stopped }
+                try await Task.sleep(for: .seconds(repositoryPollInterval))
+            }
+        }
     }
 
     // MARK: Backup
 
     @discardableResult
     public func run(_ job: BackupJobConfiguration, reason: RunReason) async throws -> JobStatus {
+        try await run(job, reason: reason, scheduler: nil, lateBy: 0)
+    }
+
+    /// `scheduler` is the state after the scheduling decision. It is saved
+    /// when the run really starts, never while it only waits for its turn.
+    @discardableResult
+    func run(_ job: BackupJobConfiguration, reason: RunReason, scheduler: SchedulerState?, lateBy: TimeInterval) async throws -> JobStatus {
         try paths.prepare()
         let lock = try JobLock(url: paths.lockFile(for: job.id))
         defer { lock.release() }
+        let cancelFile = paths.cancelFile(for: job.id)
+        try? FileManager.default.removeItem(at: cancelFile)
+        defer { try? FileManager.default.removeItem(at: cancelFile) }
+        let repositoryTurn: JobLock
+        do {
+            repositoryTurn = try await repositoryLock(for: job) {
+                var waiting = statusStore.load(job)
+                if waiting.queuedAt == nil { waiting.queuedAt = now() }
+                statusStore.save(waiting)
+                logger.log("job \(job.id): waiting for another backup on the same repository")
+            }
+        } catch {
+            var waiting = statusStore.load(job)
+            waiting.queuedAt = nil
+            statusStore.save(waiting)
+            throw error
+        }
+        defer { repositoryTurn.release() }
 
         var status = statusStore.load(job)
+        let previousState = status.state
+        if let scheduler { status.scheduler = scheduler }
+        status.queuedAt = nil
         status.state = .running
         status.reason = reason
         status.runID = UUID().uuidString.lowercased()
@@ -150,6 +335,10 @@ public final class BackupRunner: @unchecked Sendable {
             try validateSource(job)
             let repository = try validateDestination(job)
             let environment = try resticEnvironment(job, repository: repository)
+            // A run that ended badly may have left its own repository lock.
+            if previousState == .interrupted || previousState == .failed || previousState == .running {
+                _ = try? await removeStaleLocks(job)
+            }
             let result = try await execute(
                 ResticCommand.backup(job, host: hostName),
                 environment: environment, job: job, status: &status, guardVolume: true
@@ -167,10 +356,18 @@ public final class BackupRunner: @unchecked Sendable {
             // restic occasionally leaves its own lock behind over SFTP; remove
             // only stale locks (dead local processes or >30 min unrefreshed).
             _ = try? await removeStaleLocks(job)
+        } catch BackupError.stopped {
+            // The user's decision, not a fault: no retry before the next slot.
+            status.state = .interrupted
+            status.message = BackupError.stopped.errorDescription
+            status.finishedAt = now()
+            status.scheduler.lastInterruptedRunID = status.runID
+            failure = BackupError.stopped
+            logger.log("job \(job.id): stopped on request")
         } catch let error as BackupError {
             status.scheduler = Scheduler.record(success: false, reason: reason, snapshotID: nil, finishedAt: now(), state: status.scheduler)
             switch error {
-            case .destinationUnavailable, .sourceUnavailable, .alreadyRunning, .passwordUnavailable, .resticMissing:
+            case .destinationUnavailable, .sourceUnavailable, .alreadyRunning, .repositoryBusy, .passwordUnavailable, .resticMissing:
                 status.state = .blocked
             default:
                 status.state = .failed
@@ -190,6 +387,8 @@ public final class BackupRunner: @unchecked Sendable {
         status.pid = nil
         status.heartbeatAt = now()
         status.nextScheduledAt = job.schedule.nextSlot(after: now(), calendar: calendar)
+        status.addToHistory(RunRecord(startedAt: status.startedAt ?? now(), finishedAt: status.finishedAt, reason: reason, state: status.state,
+                                      snapshotID: status.snapshotID, message: status.message, lateBy: lateBy >= Scheduler.slotGrace ? lateBy : nil))
         statusStore.save(status)
         reportHeartbeats.cancel()
         if let reporter, let reportRunID {
@@ -363,8 +562,12 @@ public final class BackupRunner: @unchecked Sendable {
     /// destination volume disappears.
     func execute(
         _ arguments: [String], environment: [String: String], job: BackupJobConfiguration,
-        status: inout JobStatus, guardVolume: Bool
+        status: inout JobStatus, guardVolume: Bool, recordsStatus: Bool = true,
+        onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> ExecutionResult {
+        // Listing, checking or restoring must not overwrite the status of the
+        // job's own backup, which another process may be writing.
+        let save: @Sendable (JobStatus) -> Void = { [statusStore] in if recordsStatus { statusStore.save($0) } }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: try resticExecutable())
         process.arguments = arguments
@@ -390,20 +593,20 @@ public final class BackupRunner: @unchecked Sendable {
             }
             stderrDone.finish(0)
         }
-        ActiveChild.shared.set(process) { [statusStore, now] in
+        ActiveChild.shared.add(process) { [now] in
             // Called on SIGTERM after restic stopped: record the interruption
             // now instead of waiting for the heartbeat deadline.
             shared.update {
                 $0.state = .interrupted
                 $0.pid = nil
                 $0.finishedAt = now()
-                $0.message = "The backup was stopped before it finished (system shutdown, logout, or a stop request). No snapshot was created."
+                $0.message = Self.interruptedMessage
             }
-            statusStore.save(shared.snapshot())
+            save(shared.snapshot())
         }
-        defer { ActiveChild.shared.set(nil, onTerminate: nil) }
+        defer { ActiveChild.shared.remove(process) }
         shared.update { $0.pid = process.processIdentifier }
-        statusStore.save(shared.snapshot())
+        save(shared.snapshot())
 
         let heartbeat = DispatchSource.makeTimerSource(queue: .global())
         heartbeat.schedule(deadline: .now() + heartbeatInterval, repeating: heartbeatInterval)
@@ -419,10 +622,20 @@ public final class BackupRunner: @unchecked Sendable {
                 process.interrupt()
             }
             shared.update { $0.heartbeatAt = now() }
-            statusStore.save(shared.snapshot())
+            save(shared.snapshot())
         }
         heartbeat.resume()
         defer { heartbeat.cancel() }
+        let cancelFile = paths.cancelFile(for: job.id)
+        let stopWatch = DispatchSource.makeTimerSource(queue: .global())
+        stopWatch.schedule(deadline: .now() + 1, repeating: 1)
+        stopWatch.setEventHandler {
+            guard recordsStatus, !shared.stopRequested, FileManager.default.fileExists(atPath: cancelFile.path) else { return }
+            shared.stopRequested = true
+            process.interrupt() // restic removes its own lock
+        }
+        stopWatch.resume()
+        defer { stopWatch.cancel() }
 
         var output = Data()
         var snapshotID: String?
@@ -437,7 +650,8 @@ public final class BackupRunner: @unchecked Sendable {
                     $0.heartbeatAt = now()
                 }
                 if Date().timeIntervalSince(lastSave) >= 2 {
-                    statusStore.save(shared.snapshot())
+                    if let percent = progress.percentDone { onProgress?(percent) }
+                    save(shared.snapshot())
                     lastSave = Date()
                 }
             case .summary(let id, _, _, _):
@@ -455,6 +669,7 @@ public final class BackupRunner: @unchecked Sendable {
             try? await Task.sleep(for: .milliseconds(100))
         }
         status = shared.snapshot()
+        if shared.stopRequested { throw BackupError.stopped }
         if shared.volumeLost {
             throw BackupError.destinationUnavailable("the backup destination disappeared during the run")
         }
@@ -466,7 +681,7 @@ public final class BackupRunner: @unchecked Sendable {
         let repository = try validateDestination(job)
         var status = statusStore.load(job)
         let arguments = ResticCommand.backendOptions(job) + arguments
-        let result = try await execute(arguments, environment: try resticEnvironment(job, repository: repository), job: job, status: &status, guardVolume: false)
+        let result = try await execute(arguments, environment: try resticEnvironment(job, repository: repository), job: job, status: &status, guardVolume: false, recordsStatus: false)
         guard result.code == 0 else {
             throw BackupError.resticFailed(code: result.code, message: redact(result.tail, sourcePath: job.sourcePath))
         }
@@ -612,7 +827,7 @@ final class JobLock {
     private let fd: Int32
 
     init(url: URL) throws {
-        fd = open(url.path, O_CREAT | O_RDWR, 0o600)
+        fd = open(url.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw BackupError.invalidConfiguration("cannot open the job lock") }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             close(fd)
@@ -730,6 +945,7 @@ final class SharedRunState: @unchecked Sendable {
     private var status: JobStatus
     private let lock = NSLock()
     var volumeLost = false
+    var stopRequested = false
 
     init(status: JobStatus) {
         self.status = status
@@ -765,28 +981,30 @@ final class TailCollector: @unchecked Sendable {
     }
 }
 
-/// The running restic child, so a SIGTERM from launchd stops it cleanly.
+/// The running restic children, so a SIGTERM from launchd stops them cleanly.
 public final class ActiveChild: @unchecked Sendable {
     public static let shared = ActiveChild()
-    private var process: Process?
-    private var onTerminate: (@Sendable () -> Void)?
+    private var children: [ObjectIdentifier: (process: Process, onTerminate: @Sendable () -> Void)] = [:]
     private let lock = NSLock()
 
-    func set(_ process: Process?, onTerminate: (@Sendable () -> Void)?) {
-        lock.withLock {
-            self.process = process
-            self.onTerminate = onTerminate
-        }
+    func add(_ process: Process, onTerminate: @escaping @Sendable () -> Void) {
+        lock.withLock { children[ObjectIdentifier(process)] = (process, onTerminate) }
+    }
+
+    func remove(_ process: Process) {
+        lock.withLock { _ = children.removeValue(forKey: ObjectIdentifier(process)) }
     }
 
     /// Asks restic to stop (SIGINT lets it remove its lock), then waits briefly.
     public func interruptAndWait(seconds: TimeInterval = 20) {
-        guard let process = lock.withLock({ self.process }), process.isRunning else { return }
-        process.interrupt()
+        let running = lock.withLock { Array(children.values) }.filter(\.process.isRunning)
+        running.forEach { $0.process.interrupt() }
         let deadline = Date().addingTimeInterval(seconds)
-        while process.isRunning, Date() < deadline { usleep(100_000) }
-        if process.isRunning { process.terminate() }
-        lock.withLock { onTerminate }?()
+        while running.contains(where: \.process.isRunning), Date() < deadline { usleep(100_000) }
+        for child in running {
+            if child.process.isRunning { child.process.terminate() }
+            child.onTerminate()
+        }
     }
 }
 

@@ -1,5 +1,4 @@
 import FileCore
-import QuickLook
 import SwiftUI
 
 /// Connects a Home Services provider for one screen's use.
@@ -12,7 +11,7 @@ func connectedHomeServices(_ model: AppModel, _ connection: ConnectionProfile) a
     return provider
 }
 
-/// Managed Trash (Home Services): items are kept 7 days and can be restored.
+/// A server's Trash: items are kept 7 days and can be put back.
 struct TrashView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -35,10 +34,10 @@ struct TrashView: View {
                             .foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.originalPath.name)
-                            Text(item.originalPath.parent.map { $0.isRoot ? "/" : $0.description } ?? "/")
+                            Text("From \(([connection.name] + item.originalPath.components.dropLast()).joined(separator: " › "))")
                                 .font(.caption).foregroundStyle(.secondary)
                             if let purge = item.purgeAfter {
-                                Text("Removed permanently \(purge.formatted(date: .abbreviated, time: .omitted))")
+                                Text("Deleted for good on \(purge.formatted(date: .abbreviated, time: .omitted))")
                                     .font(.caption2).foregroundStyle(.secondary)
                             }
                         }
@@ -57,6 +56,9 @@ struct TrashView: View {
             .task { await load() }
             .refreshable { await load() }
         }
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 420)
+        #endif
     }
 
     private func load() async {
@@ -65,202 +67,41 @@ struct TrashView: View {
         do {
             items = try await connectedHomeServices(model, connection).trashItems()
         } catch {
-            message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            message = Friendly.message(error, place: connection.name)
         }
     }
 
     private func restore(_ item: TrashItem) async {
         do {
             let restored = try await connectedHomeServices(model, connection).restoreFromTrash(item.id)
-            message = restored == item.originalPath ? "Restored \(restored.name)." : "Restored as \(restored.description) (a newer item had the same name)."
+            message = restored == item.originalPath ? "Restored \(restored.name)." : "Restored as “\(restored.name)”, because a newer item has the original name."
             onRestore()
             await load()
         } catch {
-            message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            message = Friendly.message(error, place: connection.name)
         }
     }
 }
 
-/// Snapshot history from a Home Services server, grouped by source.
-struct SnapshotListView: View {
-    @Environment(AppModel.self) private var model
-    let connection: ConnectionProfile
-    @State private var snapshots: [BackupSnapshotSummary] = []
-    @State private var error: String?
-    @State private var loading = true
-
-    var body: some View {
-        List {
-            if let error { Text(error).foregroundStyle(.red) }
-            ForEach(Dictionary(grouping: snapshots, by: \.source).sorted { $0.key < $1.key }, id: \.key) { source, items in
-                Section(source) {
-                    ForEach(items.sorted { $0.time > $1.time }) { snapshot in
-                        NavigationLink {
-                            SnapshotBrowserView(connection: connection, snapshot: snapshot, path: snapshot.paths.first ?? "/")
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Text(snapshot.time.formatted(date: .abbreviated, time: .shortened))
-                                Text("\(snapshot.host) · \(String(snapshot.id.prefix(8)))").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .overlay { if loading { ProgressView() } }
-        .navigationTitle("Snapshots")
-        .task {
-            defer { loading = false }
-            do {
-                snapshots = try await connectedHomeServices(model, connection).snapshots()
-            } catch {
-                self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            }
-        }
-    }
-}
-
-/// Browses a snapshot read-only. Files can be downloaded; any item can be
-/// restored by the server into a fresh `Restores/<job>` folder, never over
-/// existing files.
-struct SnapshotBrowserView: View {
-    @Environment(AppModel.self) private var model
-    let connection: ConnectionProfile
-    let snapshot: BackupSnapshotSummary
-    let path: String
-
-    @State private var entries: [SnapshotEntry] = []
-    @State private var loading = true
-    @State private var error: String?
-    @State private var previewURL: URL?
-    @State private var restoring: SnapshotEntry?
-    @State private var restoreStatus: RestoreJobStatus?
-    @State private var busy = false
-
-    var body: some View {
-        List {
-            if let restoreStatus {
-                Section("Restore") {
-                    if restoreStatus.isFinished {
-                        if restoreStatus.state == "succeeded" {
-                            Label("Restored \(restoreStatus.filesRestored.map { "\($0) file(s)" } ?? "") into \(restoreStatus.destination ?? "Restores")", systemImage: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                        } else {
-                            Label("Restore \(restoreStatus.state): \(restoreStatus.error ?? "")", systemImage: "xmark.octagon").foregroundStyle(.red)
-                        }
-                    } else {
-                        HStack { ProgressView(); Text("Restoring (\(restoreStatus.state))…") }
-                    }
-                }
-            }
-            if let error { Text(error).foregroundStyle(.red) }
-            ForEach(entries) { entry in
-                Group {
-                    if entry.isDirectory {
-                        NavigationLink {
-                            SnapshotBrowserView(connection: connection, snapshot: snapshot, path: entry.path)
-                        } label: { row(entry) }
-                    } else {
-                        Button { Task { await download(entry) } } label: { row(entry) }.buttonStyle(.plain)
-                    }
-                }
-                .contextMenu {
-                    if !entry.isDirectory { Button("Download", systemImage: "arrow.down.circle") { Task { await download(entry) } } }
-                    Button("Restore to Files › Restores", systemImage: "clock.arrow.circlepath") { restoring = entry }
-                }
-                .swipeActions { Button("Restore") { restoring = entry }.tint(.blue) }
-            }
-        }
-        .overlay {
-            if loading { ProgressView() } else if entries.isEmpty && error == nil { ContentUnavailableView("Empty Folder", systemImage: "folder") }
-            if busy { ProgressView().controlSize(.large) }
-        }
-        .navigationTitle((path as NSString).lastPathComponent)
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button("Restore Folder") { restoring = SnapshotEntry(name: (path as NSString).lastPathComponent, path: path, isDirectory: true) }
-                    .disabled(restoreStatus.map { !$0.isFinished } ?? false)
-            }
-        }
-        .confirmationDialog("Restore “\(restoring?.name ?? "")”?", isPresented: Binding(get: { restoring != nil }, set: { if !$0 { restoring = nil } }), titleVisibility: .visible, presenting: restoring) { entry in
-            Button("Restore to a New Folder") { Task { await restore(entry) } }
-        } message: { _ in
-            Text("The server restores a copy into a new Restores folder on the destination. Nothing existing is overwritten.")
-        }
-        .filePreview($previewURL)
-        .task { await load() }
-    }
-
-    private func row(_ entry: SnapshotEntry) -> some View {
-        HStack {
-            Image(systemName: entry.isDirectory ? "folder.fill" : "doc").foregroundStyle(entry.isDirectory ? Color.accentColor : .secondary)
-            VStack(alignment: .leading) {
-                Text(entry.name)
-                if let size = entry.size { Text(Format.bytes(size)).font(.caption).foregroundStyle(.secondary) }
-            }
-        }
-    }
-
-    private func report(_ error: any Error) {
-        self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-    }
-
-    private func load() async {
-        defer { loading = false }
-        do {
-            entries = try await connectedHomeServices(model, connection).snapshotEntries(snapshot.id, path: path)
-        } catch {
-            report(error)
-        }
-    }
-
-    private func download(_ entry: SnapshotEntry) async {
-        busy = true
-        defer { busy = false }
-        do {
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SnapshotFiles/\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let target = folder.appendingPathComponent(entry.name)
-            try await connectedHomeServices(model, connection).downloadSnapshotFile(snapshot.id, path: entry.path, to: target)
-            previewURL = target
-        } catch {
-            report(error)
-        }
-    }
-
-    private func restore(_ entry: SnapshotEntry) async {
-        do {
-            let provider = try await connectedHomeServices(model, connection)
-            let jobID = try await provider.startRestore(snapshotID: snapshot.id, include: [entry.path], idempotencyKey: "app-restore-\(UUID().uuidString.lowercased())")
-            restoreStatus = RestoreJobStatus(id: jobID, state: "waiting")
-            while let status = restoreStatus, !status.isFinished {
-                try await Task.sleep(for: .seconds(2))
-                restoreStatus = try await provider.restoreJob(jobID)
-            }
-        } catch is CancellationError {
-        } catch {
-            report(error)
-        }
-        restoring = nil
-    }
-}
-
-/// Picks a destination folder within one connection for Move.
+/// Picks a folder within one location for Move.
 struct FolderPickerView: View {
-    @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let connection: ConnectionProfile
-    let moving: RemoteItem
+    let moving: [RemoteItem]
     let onPick: (RemotePath) -> Void
 
     var body: some View {
         NavigationStack {
-            FolderPickerLevel(connection: connection, path: .root, moving: moving) { destination in
+            FolderPickerLevel(connection: connection, path: .root, excluded: moving.map(\.path), currentFolder: moving.first?.path.parent,
+                              actionTitle: moving.count == 1 ? "Move “\(moving[0].name)” Here" : "Move \(moving.count) Items Here") { destination in
                 onPick(destination)
                 dismiss()
             }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }
+        #if os(macOS)
+        .frame(minWidth: 440, minHeight: 420)
+        #endif
     }
 }
 
@@ -268,41 +109,87 @@ struct FolderPickerLevel: View {
     @Environment(AppModel.self) private var model
     let connection: ConnectionProfile
     let path: RemotePath
-    let moving: RemoteItem
+    /// Folders being moved: they cannot go into themselves.
+    let excluded: [RemotePath]
+    var currentFolder: RemotePath?
+    let actionTitle: String
     let onPick: (RemotePath) -> Void
     @State private var folders: [RemoteItem] = []
-    @State private var error: String?
+    @State private var loading = true
+    @State private var problem: (message: String, technical: String)?
+    @State private var namingFolder = false
+    @State private var newName = ""
 
     var body: some View {
         List {
-            if let error { Text(error).foregroundStyle(.red) }
+            if let problem { ProblemRow(message: problem.message, technical: problem.technical) { Task { await load() } } }
             ForEach(folders) { folder in
                 NavigationLink {
-                    FolderPickerLevel(connection: connection, path: folder.path, moving: moving, onPick: onPick)
+                    FolderPickerLevel(connection: connection, path: folder.path, excluded: excluded, currentFolder: currentFolder, actionTitle: actionTitle, onPick: onPick)
                 } label: {
                     Label(folder.name, systemImage: "folder")
                 }
                 .accessibilityIdentifier("pick-\(folder.name)")
             }
         }
+        .overlay {
+            if folders.isEmpty, problem == nil {
+                if loading { ProgressView() } else { Text("No folders in here").foregroundStyle(.secondary) }
+            }
+        }
         .navigationTitle(path.isRoot ? connection.name : path.name)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("New Folder", systemImage: "folder.badge.plus") { newName = ""; namingFolder = true }
+            }
+        }
+        .alert("New Folder", isPresented: $namingFolder) {
+            TextField("Name", text: $newName).autocorrectionDisabled()
+            Button("Create") { Task { await create() } }
+            Button("Cancel", role: .cancel) {}
+        }
         .safeAreaInset(edge: .bottom) {
-            Button("Move “\(moving.name)” Here") { onPick(path) }
+            Button { onPick(path) } label: { Text(actionTitle).lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity) }
                 .buttonStyle(.borderedProminent)
-                .disabled(moving.path.parent == path)
+                .controlSize(.large)
+                .disabled(currentFolder == path)
                 .padding()
+                .background(.bar)
                 .accessibilityIdentifier("moveHere")
         }
-        .task {
-            do {
-                let provider = try model.provider(for: connection)
-                try await provider.connect()
-                defer { Task { await provider.disconnect() } }
-                // A folder cannot be moved into itself.
-                folders = try await provider.list(path).filter { $0.isDirectory && !$0.path.isWithin(moving.path) }
-            } catch {
-                self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            }
+        .task { await load() }
+    }
+
+    private func withProvider<T>(_ body: (any StorageProvider) async throws -> T) async throws -> T {
+        let provider = try model.provider(for: connection)
+        try await provider.connect()
+        defer { Task { await provider.disconnect() } }
+        return try await body(provider)
+    }
+
+    private func load() async {
+        loading = true
+        defer { loading = false }
+        do {
+            let listing = try await withProvider { try await $0.list(path) }
+            folders = FolderSort.name.sorted(listing.filter { item in item.isDirectory && !excluded.contains { item.path.isWithin($0) } }, ascending: true)
+            problem = nil
+        } catch is CancellationError {
+        } catch {
+            problem = (Friendly.message(error, place: connection.name), Friendly.technical(error))
+        }
+    }
+
+    private func create() async {
+        do {
+            let target = try path.appending(newName.trimmingCharacters(in: .whitespaces))
+            try await withProvider { try await $0.createDirectory(target) }
+            await load()
+        } catch {
+            problem = (Friendly.message(error, place: connection.name), Friendly.technical(error))
         }
     }
 }

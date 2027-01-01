@@ -173,7 +173,7 @@ final class AddStorageFlowTests: XCTestCase {
         XCTAssertTrue(complete.waitForExistence(timeout: 60), "upload completes")
         capture(app, "04-transfers")
 
-        openTab(app, "Locations")
+        openTab(app, "Files")
         XCTAssertTrue(app.buttons["item-FB Acceptance"].waitForExistence(timeout: 10) || app.staticTexts["FB Acceptance"].waitForExistence(timeout: 10))
         capture(app, "03-browser")
 

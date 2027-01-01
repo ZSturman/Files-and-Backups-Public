@@ -17,6 +17,14 @@ final class AppModel {
     private(set) var connections: [ConnectionProfile] = []
     private(set) var jobs: [TransferJob] = []
     private(set) var downloads: [DownloadJob] = []
+    /// Measured speed of each running transfer.
+    private(set) var rates = TransferRates()
+    var favorites: [SavedPlace] = AppModel.loadPlaces("favorites.v1") {
+        didSet { AppModel.savePlaces(favorites, "favorites.v1") }
+    }
+    var recents: [SavedPlace] = AppModel.loadPlaces("recents.v1") {
+        didSet { AppModel.savePlaces(recents, "recents.v1") }
+    }
     /// Usage, last backup and reachability per location, for the home screen.
     var summaries: [UUID: LocationSummary] = [:]
     /// Shares locations with the owner's other devices (nil in UI tests).
@@ -47,6 +55,7 @@ final class AppModel {
     #if os(iOS)
     private(set) var phoneBackup: PhoneBackupController!
     #endif
+    private(set) var backups: BackupCenter!
 
     init(appSupport: URL? = nil, credentials: (any CredentialStore)? = nil, locationSync: (any LocationSyncStore)? = ICloudKeychainLocationSync()) {
         self.locationSync = locationSync
@@ -77,6 +86,7 @@ final class AppModel {
         #if os(iOS)
         phoneBackup = PhoneBackupController(model: self)
         #endif
+        backups = BackupCenter(model: self)
         observeQueue()
         background.register(model: self)
         mergeSyncedLocations()
@@ -138,6 +148,8 @@ final class AppModel {
     }
 
     private func transfersChanged() {
+        rates.record(jobs.filter { $0.state == .transferring }.map { ($0.id, $0.committedBytes) }
+                     + downloads.filter { $0.state == .transferring }.map { ($0.id, $0.receivedBytes) })
         background.update(uploads: jobs, downloads: downloads)
         // The job lists arrive asynchronously after enqueueing, so request
         // background time here rather than only where transfers start.
@@ -238,6 +250,10 @@ final class AppModel {
     func resume(_ job: DownloadJob) { Task { await downloadQueue.resume(job.id) }; background.workStarted() }
     func retry(_ job: DownloadJob) { Task { await downloadQueue.retry(job.id) }; background.workStarted() }
     func cancel(_ job: DownloadJob) { Task { await downloadQueue.cancel(job.id) } }
+
+    var activeTransferCount: Int {
+        jobs.filter { $0.state.isActive }.count + downloads.filter { $0.state.isActive }.count
+    }
 
     var stagingUsedBytes: Int64 { staging.usedBytes() }
 

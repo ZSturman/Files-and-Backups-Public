@@ -1,7 +1,11 @@
-# Mac backup companion
+# Mac backup helper
 
 `fbbackup-agent` makes encrypted, versioned backups of folders on your Mac with [restic](https://restic.net). It runs on
-its own schedule, without the app. It is a command-line tool that you build from this source.
+its own schedule, without the app. You build and install it once from this source (`scripts/install-mac-agent.sh`).
+
+**With the helper installed, use the app:** Backups › **New Backup**, **Back Up Now**, **Change Time…** and **Restore Files**. The first time, the app
+asks you to allow it to control backups. macOS then asks **Files & Backups Helper** for each protected folder; choose Allow.
+The commands below do the same without the app.
 
 **You need** Xcode's command-line tools and restic (`brew install restic`).
 
@@ -42,6 +46,9 @@ A restore goes only into a new or empty folder. `--verify` compares each restore
 
 - It checks the identity of the destination disk before and during a run. With another disk, or none, it writes nothing.
 - A run that was stopped is recorded as interrupted. Backups older than 26 hours are shown as overdue.
+- Every backup that is due stays queued until it has run, also when another backup, the network or the drive keeps it waiting for
+  hours, and after a restart. Only one run at a time writes to a repository.
+- It waits while the Mac is on a hotspot or in Low Data Mode, and runs when there is a normal network.
 - It never deletes old backups by itself. `retention-preview` only shows what would go.
 - macOS protects Desktop, Documents and Downloads. If those are skipped, allow the tool under System Settings › Privacy &
   Security › Full Disk Access.

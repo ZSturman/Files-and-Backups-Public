@@ -33,7 +33,7 @@ final class DeviceFeatureTests: XCTestCase {
         chooseManualSetup(app)
         XCTAssertTrue(app.buttons["saveConnection"].waitForExistence(timeout: 10))
         app.buttons["saveConnection"].tap()
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS ' used of '")).firstMatch.waitForExistence(timeout: 40),
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS ' free of '")).firstMatch.waitForExistence(timeout: 40),
                       "location card shows space")
         return app
     }
@@ -66,7 +66,7 @@ final class DeviceFeatureTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["pairConnected"].waitForExistence(timeout: 40) || app.otherElements["pairConnected"].exists, "connected")
         capture(app, "pair-connected")
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH 'Last backup:'")).firstMatch.waitForExistence(timeout: 40))
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS ' free of '")).firstMatch.waitForExistence(timeout: 40))
         capture(app, "locations-after-pairing")
     }
 
@@ -75,11 +75,13 @@ final class DeviceFeatureTests: XCTestCase {
     func testThisDevicesPairingWorks() throws {
         let app = XCUIApplication()
         app.launch()
-        let used = app.staticTexts.containing(NSPredicate(format: "label CONTAINS ' used of '")).firstMatch
+        let used = app.staticTexts.containing(NSPredicate(format: "label CONTAINS ' free of '")).firstMatch
         XCTAssertTrue(used.waitForExistence(timeout: 40), "a location shows space used")
-        let backup = app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH 'Last backup:'")).firstMatch
-        XCTAssertTrue(backup.waitForExistence(timeout: 40), "the Pi shows its latest backup")
         capture(app, "paired-app")
+        openTab(app, "Backups")
+        let backup = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'backup-'")).firstMatch
+        XCTAssertTrue(backup.waitForExistence(timeout: 40), "the Pi’s backups are listed")
+        capture(app, "paired-backups")
     }
 
     /// Upload continues while the app is in the background (iOS 26+), then the
@@ -123,9 +125,10 @@ final class DeviceFeatureTests: XCTestCase {
         #endif
 
         XCTAssertTrue(app.staticTexts["Complete"].waitForExistence(timeout: 300), "upload completes")
-        openTab(app, "Locations")
+        openTab(app, "Files")
         let folder = app.buttons["item-FB Acceptance"]
         XCTAssertTrue(waitRevealing(folder, in: app, timeout: 30))
+        sleep(3) // the list refreshes after an upload, which closes an open swipe
         folder.swipeRight()
         let download = app.buttons["Download"]
         XCTAssertTrue(download.waitForExistence(timeout: 5), "leading swipe offers Download")
@@ -144,6 +147,7 @@ final class DeviceFeatureTests: XCTestCase {
     /// Phone Backup copies a fixture folder, then finds nothing new.
     func testPhoneBackupCopiesOnlyNewFiles() throws {
         let app = try launchWithLocation(extraEnvironment: ["FB_UITEST_PHONE_BACKUP_FIXTURE": "1"])
+        openTab(app, "Backups")
         let row = app.buttons.containing(NSPredicate(format: "label CONTAINS 'Back Up This'")).firstMatch
         XCTAssertTrue(waitRevealing(row, in: app, timeout: 20))
         row.tap()
@@ -169,6 +173,7 @@ final class DeviceFeatureTests: XCTestCase {
     /// One file that can't be read must not keep the others from being backed up.
     func testPhoneBackupGoesOnPastAnUnreadableFile() throws {
         let app = try launchWithLocation(extraEnvironment: ["FB_UITEST_PHONE_BACKUP_FIXTURE": "1", "FB_UITEST_PHONE_BACKUP_UNREADABLE": "1"])
+        openTab(app, "Backups")
         let row = app.buttons.containing(NSPredicate(format: "label CONTAINS 'Back Up This'")).firstMatch
         XCTAssertTrue(waitRevealing(row, in: app, timeout: 20))
         row.tap()
@@ -224,6 +229,7 @@ final class DeviceFeatureTests: XCTestCase {
 
     /// Opens Phone Backup with the newest photos as the source and returns Back Up Now.
     private func openPhoneBackupWithPhotos(_ app: XCUIApplication) -> XCUIElement {
+        openTab(app, "Backups")
         let row = app.buttons.containing(NSPredicate(format: "label CONTAINS 'Back Up This'")).firstMatch
         XCTAssertTrue(waitRevealing(row, in: app, timeout: 20))
         row.tap()
@@ -369,7 +375,7 @@ final class DeviceFeatureTests: XCTestCase {
     }
 
     private func removeLocation(_ name: String, in app: XCUIApplication) {
-        openTab(app, "Locations")
+        openTab(app, "Files")
         let card = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", name)).firstMatch
         XCTAssertTrue(card.waitForExistence(timeout: 10))
         card.swipeLeft()

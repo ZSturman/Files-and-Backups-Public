@@ -1,61 +1,64 @@
 import XCTest
 
-/// Screenshots for the App Store and the README, from made-up files on the disposable
-/// Samba fixture (scripts/store-screenshots.sh). Skipped unless FB_STORE_SCREENSHOTS=1.
+/// Pictures for the App Store and the README, from the app's made-up files and
+/// backups (scripts/store-screenshots.sh). Skipped unless FB_STORE_SCREENSHOTS=1.
 final class StoreScreenshotTests: XCTestCase {
-    override func setUp() { startInPortraitOnPhone() }
+    override func setUp() {
+        continueAfterFailure = false
+        startInPortraitOnPhone()
+    }
 
     private func capture(_ app: XCUIApplication, _ name: String) {
         sleep(1)
         let attachment = XCTAttachment(screenshot: app.screenshot())
-        attachment.name = name
+        attachment.name = "store-" + name
         attachment.lifetime = .keepAlways
         add(attachment)
     }
 
+    private func go(_ app: XCUIApplication, _ name: String) {
+        if app.tabBars.buttons[name].exists { return app.tabBars.buttons[name].tap() }
+        let row = app.staticTexts["tab-\(name)"].firstMatch
+        if !row.waitForExistence(timeout: 2) || !row.isHittable { app.navigationBars.buttons.firstMatch.tap() }
+        XCTAssertTrue(row.waitForExistence(timeout: 5), name)
+        row.tap()
+    }
+
     func testStoreScreenshots() throws {
-        let env = ProcessInfo.processInfo.environment
-        guard env["FB_STORE_SCREENSHOTS"] == "1" else { throw XCTSkip("Set FB_STORE_SCREENSHOTS=1") }
-        continueAfterFailure = false
+        guard ProcessInfo.processInfo.environment["FB_STORE_SCREENSHOTS"] == "1" else { throw XCTSkip("Set FB_STORE_SCREENSHOTS=1") }
         let app = XCUIApplication()
-        app.launchArguments = ["-FBUITestIsolatedState"]
-        app.launchEnvironment["FB_UITEST_PREFILL"] = "1"
-        app.launchEnvironment["FB_UITEST_NAME"] = "Family Drive"
-        for key in ["HOST", "PORT", "SHARE", "USER", "PASSWORD"] {
-            app.launchEnvironment["FB_SMB_TEST_\(key)"] = try XCTUnwrap(env["FB_SMB_TEST_\(key)"])
-        }
+        app.launchArguments = ["-FBUITestIsolatedState", "-FBUITestBackupSample", "YES", "-FBUITestSampleFiles", "YES", "-FBUITestStore", "YES"]
         app.launch()
-        XCTAssertTrue(app.buttons["addStorageEmpty"].waitForExistence(timeout: 20))
-        capture(app, "store-5-first-launch")
-        app.buttons["addStorageEmpty"].tap()
-        if !app.buttons["manual-localFolder"].waitForExistence(timeout: 15) { app.buttons["addStorageEmpty"].tap() }
-        XCTAssertTrue(app.buttons["manual-localFolder"].waitForExistence(timeout: 15))
-        capture(app, "store-4-add-location")
-        app.buttons["manual-smb"].tap()
-        XCTAssertTrue(app.buttons["saveConnection"].waitForExistence(timeout: 15))
-        waitForBannerToClear()
-        app.buttons["saveConnection"].tap()
         let drive = app.buttons["location-Family Drive"]
-        XCTAssertTrue(drive.waitForExistence(timeout: 15))
-        sleep(4)
-        capture(app, "store-1-locations")
+        XCTAssertTrue(drive.waitForExistence(timeout: 20))
         drive.tap()
-        let photos = app.buttons["item-Photos"]
-        XCTAssertTrue(photos.waitForExistence(timeout: 30))
-        capture(app, "store-2-browser")
-        let recipes = app.buttons["item-Recipes"]
-        for name in ["Photos", "Recipes"] {
-            let item = name == "Photos" ? photos : recipes
-            item.swipeRight()
-            let download = app.buttons["Download"]
-            XCTAssertTrue(download.waitForExistence(timeout: 5))
-            download.tap()
-            XCTAssertTrue(app.staticTexts["browserDownloadStatus"].waitForExistence(timeout: 15))
-        }
-        openTab(app, "Transfers")
-        let state = app.staticTexts["downloadState-Recipes"]
-        XCTAssertTrue(state.waitForExistence(timeout: 20))
-        wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == 'Complete'"), object: state)], timeout: 60)
-        capture(app, "store-3-transfers")
+        XCTAssertTrue(app.buttons["item-Household"].waitForExistence(timeout: 15))
+        capture(app, "1-files")
+        app.buttons["item-Recipes"].swipeRight()
+        XCTAssertTrue(app.buttons["Download"].waitForExistence(timeout: 5))
+        app.buttons["Download"].tap()
+        XCTAssertTrue(app.staticTexts["browserDownloadStatus"].waitForExistence(timeout: 15))
+        go(app, "Backups")
+        let backup = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'backup-' AND label CONTAINS 'Projects'")).firstMatch
+        XCTAssertTrue(backup.waitForExistence(timeout: 15))
+        capture(app, "2-backups")
+        backup.tap()
+        XCTAssertTrue(app.buttons["restoreFiles"].waitForExistence(timeout: 10))
+        app.buttons["restoreFiles"].tap()
+        let version = app.descendants(matching: .any)["version"].firstMatch
+        XCTAssertTrue(version.waitForExistence(timeout: 10))
+        version.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["check-Budget.xlsx"].firstMatch.waitForExistence(timeout: 10))
+        app.descendants(matching: .any)["check-Budget.xlsx"].firstMatch.tap()
+        capture(app, "3-restore")
+        go(app, "Transfers")
+        XCTAssertTrue(app.staticTexts["downloadState-Recipes"].waitForExistence(timeout: 20))
+        capture(app, "4-transfers")
+        go(app, "Files")
+        if !app.buttons["addStorage"].waitForExistence(timeout: 2) { go(app, "Files") }
+        XCTAssertTrue(app.buttons["addStorage"].waitForExistence(timeout: 5))
+        app.buttons["addStorage"].tap()
+        XCTAssertTrue(app.buttons["manual-localFolder"].waitForExistence(timeout: 15))
+        capture(app, "5-add-location")
     }
 }

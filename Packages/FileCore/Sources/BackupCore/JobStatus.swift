@@ -27,6 +27,29 @@ public struct JobProgress: Codable, Hashable, Sendable {
     }
 }
 
+/// One finished (or abandoned) run, kept for the history shown in the apps.
+public struct RunRecord: Codable, Hashable, Sendable {
+    public var startedAt: Date
+    public var finishedAt: Date?
+    public var reason: RunReason?
+    /// `succeeded`, `failed`, `blocked` or `interrupted` (never running).
+    public var state: JobRunState
+    public var snapshotID: String?
+    public var message: String?
+    /// How late an automatic run started after its daily time, in seconds.
+    public var lateBy: TimeInterval?
+
+    public init(startedAt: Date, finishedAt: Date?, reason: RunReason?, state: JobRunState, snapshotID: String? = nil, message: String? = nil, lateBy: TimeInterval? = nil) {
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.reason = reason
+        self.state = state
+        self.snapshotID = snapshotID
+        self.message = message
+        self.lateBy = lateBy
+    }
+}
+
 /// The one status record per job that the app and CLI read. Written
 /// atomically by the companion; heartbeat and progress are separate so a
 /// stalled restic is distinguishable from a slow one.
@@ -54,6 +77,19 @@ public struct JobStatus: Codable, Hashable, Sendable {
     public var lastRetentionAt: Date?
     public var lastRetentionMessage: String?
 
+    /// Due and waiting for its turn since this time (another backup or an
+    /// integrity check is using the same repository). `state` keeps the last
+    /// outcome, so older readers of this file still understand it.
+    public var queuedAt: Date?
+    /// Newest first, at most `historyLimit` runs.
+    public var history: [RunRecord]?
+
+    public static let historyLimit = 30
+
+    public mutating func addToHistory(_ record: RunRecord) {
+        history = Array(([record] + (history ?? [])).prefix(Self.historyLimit))
+    }
+
     public static let heartbeatDeadline: TimeInterval = 300
 
     public init(jobID: String, jobName: String) {
@@ -75,6 +111,11 @@ public struct JobStatus: Codable, Hashable, Sendable {
         }
         return self
     }
+
+    static let meteredMessage = "Waiting for an unmetered network"
+
+    /// Due, and held back only to save mobile data.
+    public var isWaitingForNetwork: Bool { message?.hasPrefix(Self.meteredMessage) == true }
 
     /// The status only reports a scheduler waiting for a disk or a network,
     /// not the outcome of a run.

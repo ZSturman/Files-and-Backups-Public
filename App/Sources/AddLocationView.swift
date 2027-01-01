@@ -38,14 +38,14 @@ struct AddLocationView: View {
 
                 Section {
                     Button { present(.manual(StoragePrefill(kind: .smb))) } label: {
-                        option("External Drive on a Raspberry Pi", "Connect to an SMB share to browse the drive’s existing files", "externaldrive")
+                        option("External Drive on a Raspberry Pi", "Browse a drive the Pi shares on your network", "externaldrive")
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("addPiDrive")
                     NavigationLink {
                         FilesPiConnection().navigationTitle("Connect Your Pi")
                     } label: {
-                        option("Raspberry Pi with Home Services", "Pair with a code to access managed files and backups", "qrcode.viewfinder")
+                        option("Raspberry Pi with Home Services", "Scan a code to connect files and backups at once", "qrcode.viewfinder")
                     }
                     .accessibilityIdentifier("addPi")
                 } header: {
@@ -72,10 +72,10 @@ struct AddLocationView: View {
 
     private func manualDetail(_ kind: ProviderKind) -> String {
         switch kind {
-        case .smb: return "Browse existing files on a shared drive, including a USB drive attached to a Pi"
-        case .sftp: return "Any computer with SSH, including a Pi"
-        case .webDAV: return "An HTTPS WebDAV server or NAS"
-        case .homeServices: return "Home Services address and app token"
+        case .smb: return "A NAS, a Mac or PC that shares files, or a drive attached to a server"
+        case .sftp: return "A computer you sign in to over SSH"
+        case .webDAV: return "A WebDAV address that starts with https"
+        case .homeServices: return "Enter its address and access token by hand"
         case .localFolder:
             #if os(macOS)
             return "A folder or external disk on this Mac"

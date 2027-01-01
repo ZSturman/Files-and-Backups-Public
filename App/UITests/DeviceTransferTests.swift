@@ -4,10 +4,10 @@ import XCTest
 /// fixture (scripts/run-device-tests.sh). Covers navigation, Add Storage,
 /// browse, folder upload, app backgrounding mid-transfer, termination and
 /// relaunch mid-transfer, and keep-both on a repeat upload.
-/// iPhone shows a bottom tab bar; iPadOS shows tabs as top-bar buttons.
+/// iPhone shows a bottom tab bar; iPad shows a sidebar.
 func tab(_ app: XCUIApplication, _ name: String) -> XCUIElement {
     let bar = app.tabBars.buttons[name]
-    return bar.exists ? bar : app.buttons[name].firstMatch
+    return bar.exists ? bar : app.staticTexts["tab-\(name)"].firstMatch
 }
 
 /// Taps a tab until it is selected: a first tap can be spent closing a row's
@@ -15,6 +15,8 @@ func tab(_ app: XCUIApplication, _ name: String) -> XCUIElement {
 func openTab(_ app: XCUIApplication, _ name: String) {
     for _ in 0..<3 {
         let button = tab(app, name)
+        // A collapsed sidebar (iPad in portrait or a narrow window).
+        if !button.exists, app.navigationBars.buttons["Show Sidebar"].exists { app.navigationBars.buttons["Show Sidebar"].tap() }
         button.tap()
         if button.waitForSelection(timeout: 2) { return }
     }
@@ -141,7 +143,7 @@ final class DeviceTransferTests: XCTestCase {
         openTab(app, "Settings")
         XCTAssertTrue(app.switches.firstMatch.waitForExistence(timeout: 5))
         capture(app, "device-settings")
-        openTab(app, "Locations")
+        openTab(app, "Files")
         XCTAssertTrue(app.buttons["addStorageEmpty"].exists)
     }
 
@@ -188,7 +190,7 @@ final class DeviceTransferTests: XCTestCase {
         capture(app, "device-complete-after-background")
 
         // Phase 2: repeat upload (keep-both) and terminate mid-transfer.
-        openTab(app, "Locations")
+        openTab(app, "Files")
         if !app.buttons["browserAdd"].waitForExistence(timeout: 5) {
             app.buttons.containing(NSPredicate(format: "label CONTAINS 'Mac via Tailscale'")).firstMatch.tap()
         }
@@ -211,7 +213,7 @@ final class DeviceTransferTests: XCTestCase {
         XCTAssertEqual(completes.count, 2, "both jobs complete")
         capture(app, "device-both-complete")
 
-        openTab(app, "Locations")
+        openTab(app, "Files")
         let destination = app.buttons.containing(NSPredicate(format: "label CONTAINS 'Mac via Tailscale'")).firstMatch
         if destination.waitForExistence(timeout: 5) { destination.tap() }
         XCTAssertTrue(app.buttons["item-FB Acceptance (2)"].waitForExistence(timeout: 20)

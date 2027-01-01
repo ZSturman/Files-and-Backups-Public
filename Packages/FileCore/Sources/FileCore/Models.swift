@@ -68,7 +68,7 @@ public enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable 
 
     public var displayName: String {
         switch self {
-        case .smb: return "SMB File Share"
+        case .smb: return "Shared Drive (SMB)"
         case .homeServices: return "Home Services"
         case .localFolder:
             #if os(macOS)
@@ -76,8 +76,8 @@ public enum ProviderKind: String, Codable, Sendable, CaseIterable, Identifiable 
             #else
             return "Folder or USB Drive on This Device"
             #endif
-        case .webDAV: return "WebDAV (HTTPS)"
-        case .sftp: return "SFTP"
+        case .webDAV: return "Web Storage (WebDAV)"
+        case .sftp: return "Another Computer (SFTP)"
         }
     }
 

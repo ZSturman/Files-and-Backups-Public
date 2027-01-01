@@ -281,6 +281,8 @@ final class MeteredNetworkTests: XCTestCase {
         var job = BackupJobConfiguration(id: "m", name: "M", sourcePath: temp.appendingPathComponent("src").path,
                                          destination: .localRepository(path: temp.appendingPathComponent("repo").path, volumeUUID: try VolumeIdentity.of(path: temp.path).uuid),
                                          password: .privateFile("p"))
+        let local = job.destination
+        job.destination = .sftpRepository(user: "u", host: "pi.invalid", path: "/b/repo", mountPoint: "/b", volumeUUID: "X")
         let runner = BackupRunner(paths: paths, configuration: AgentConfiguration(jobs: [job]))
         runner.networkCost = { NetworkCost.Snapshot(isExpensive: true, isConstrained: false, isSatisfied: true) }
         let before = runner.status(job).scheduler
@@ -289,10 +291,24 @@ final class MeteredNetworkTests: XCTestCase {
         XCTAssertEqual(after.scheduler, before, "no slot or trigger consumed")
         XCTAssertTrue(after.message?.contains("unmetered") == true)
         XCTAssertNotEqual(after.state, .running)
+        XCTAssertEqual(BackupAssessment.evaluate(job, status: after, helperRunning: true).condition, .waitingForNetwork)
+        XCTAssertGreaterThan(try XCTUnwrap(after.nextScheduledAt), Date(), "the next time shown is not in the past")
 
-        // Opting in lets the job proceed to the normal decision (which fails
-        // here on the missing password, proving it was attempted).
-        job.allowMeteredNetworks = true
+        // January 1: backups that were not due yet were shown as waiting too.
+        var covered = after
+        covered.state = .blocked
+        covered.scheduler.lastScheduledSuccessAt = Date()
+        covered.scheduler.lastSuccessAt = Date()
+        covered.scheduler.lastHandledSlot = Date()
+        StatusStore(paths: paths).save(covered)
+        await runner.tick(systemEvent: nil)
+        XCTAssertNil(runner.status(job).message, "nothing to wait for")
+        XCTAssertEqual(runner.status(job).state, .succeeded)
+
+        // A drive on this Mac needs no network: the run is attempted (and
+        // fails here on the missing password).
+        job.destination = local
+        StatusStore(paths: paths).save(JobStatus(jobID: job.id, jobName: job.name))
         runner.configuration.jobs = [job]
         await runner.tick(systemEvent: Date())
         XCTAssertNotNil(runner.status(job).scheduler.lastAttemptAt)

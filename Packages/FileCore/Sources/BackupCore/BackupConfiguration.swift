@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Where restic gets the repository password. Nothing here is the password.
@@ -125,6 +126,9 @@ public enum BackupError: Error, Equatable, LocalizedError {
     case destinationUnavailable(String)
     case sourceUnavailable(String)
     case alreadyRunning
+    case repositoryBusy
+    /// The user asked to stop the run.
+    case stopped
     case resticMissing
     case resticFailed(code: Int32, message: String)
     case unsupported(String)
@@ -137,6 +141,8 @@ public enum BackupError: Error, Equatable, LocalizedError {
         case .destinationUnavailable(let detail): return "Backup destination unavailable: \(detail)."
         case .sourceUnavailable(let detail): return "Backup source unavailable: \(detail)."
         case .alreadyRunning: return "Another run of this backup job is already in progress."
+        case .stopped: return "You stopped this backup. Earlier backups are unaffected; the next one runs at its usual time."
+        case .repositoryBusy: return "Another backup kept using the same storage for hours. This backup will be tried again."
         case .resticMissing: return "restic was not found. Install it (for example `brew install restic`) or set resticPath."
         case .resticFailed(let code, let message): return "restic exited with status \(code): \(message)"
         case .unsupported(let detail): return "Not supported: \(detail)."
@@ -175,6 +181,28 @@ public struct AgentPaths: Sendable {
     public func statusFile(for jobID: String) -> URL { statusDirectory.appendingPathComponent("\(jobID).json") }
     public func lockFile(for jobID: String) -> URL { locksDirectory.appendingPathComponent("\(jobID).lock") }
 
+    /// Serializes work on one repository across jobs and processes.
+    public func repositoryLockFile(for destination: BackupDestination) -> URL {
+        let digest = SHA256.hash(data: Data(destination.summary.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        return locksDirectory.appendingPathComponent("repository-\(digest).lock")
+    }
+    /// Exists while the user has asked a running backup to stop.
+    func cancelFile(for jobID: String) -> URL { locksDirectory.appendingPathComponent("\(jobID).cancel") }
+    var tickLockFile: URL { locksDirectory.appendingPathComponent("agent-tick.lock") }
+
+    /// What the companion itself is doing, apart from any one job.
+    public var agentStateFile: URL { home.appendingPathComponent("agent.json") }
+
+    public func loadAgentState() -> AgentState? {
+        guard let data = try? Data(contentsOf: agentStateFile) else { return nil }
+        return try? JSONDecoder.backup.decode(AgentState.self, from: data)
+    }
+
+    func saveAgentState(_ state: AgentState) {
+        guard let data = try? JSONEncoder.backup.encode(state) else { return }
+        try? writePrivate(data, to: agentStateFile)
+    }
+
     /// Creates the private directories with owner-only permissions.
     public func prepare() throws {
         let manager = FileManager.default
@@ -193,6 +221,21 @@ public struct AgentPaths: Sendable {
         try prepare()
         try writePrivate(try JSONEncoder.backup.encode(configuration), to: configFile)
     }
+}
+
+/// Written by every scheduler pass. An app that sees an old `lastTickAt`
+/// knows that no backup will start, whatever the job records say.
+public struct AgentState: Codable, Hashable, Sendable {
+    public var lastTickAt: Date?
+    public var version: Int?
+    /// `checking` during an integrity check; nil otherwise.
+    public var activity: String?
+    public var activityStartedAt: Date?
+
+    /// 2: queue, run history, one repository lock, late slots always run.
+    public static let currentVersion = 2
+
+    public init() {}
 }
 
 /// Atomic write readable only by the owner.

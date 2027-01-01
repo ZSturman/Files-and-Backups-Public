@@ -1,9 +1,7 @@
 import FileCore
 import SwiftUI
 
-/// One file: metadata and every action in plain sight (Open, Share, Rename,
-/// Move, Delete/Trash). Navigation links work reliably on iPhone, iPad, and
-/// Mac, unlike tap targets inside list rows.
+/// One file: Open first, then every other action in plain sight.
 struct FileDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -14,25 +12,39 @@ struct FileDetailView: View {
     @State private var previewURL: URL?
     @State private var shareURL: URL?
     @State private var working: String?
-    @State private var error: String?
+    @State private var problem: (message: String, technical: String)?
     @State private var renaming = false
     @State private var renameText = ""
     @State private var moving = false
     @State private var confirmingDelete = false
     @State private var downloadFlow = DownloadFlow()
 
+    private var subtitle: String {
+        [item.size.map(Format.bytes), item.modified.map { "Modified \(When.day($0))" }].compactMap { $0 }.joined(separator: " · ")
+    }
+
     private var trash: Bool { capabilities?.restorableTrash.isSupported == true }
 
     var body: some View {
         List {
             Section {
-                LabeledContent("Name", value: item.name)
-                LabeledContent("Folder", value: item.path.parent.map { $0.isRoot ? connection.name : $0.description } ?? connection.name)
-                if let size = item.size { LabeledContent("Size", value: Format.bytes(size)) }
-                if let modified = item.modified { LabeledContent("Modified", value: modified.formatted(date: .abbreviated, time: .shortened)) }
+                VStack(spacing: 10) {
+                    Image(systemName: FileIcon.symbol(for: item.name))
+                        .font(.system(size: 56))
+                        .foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                    Text(item.name).font(.title3.weight(.semibold)).multilineTextAlignment(.center).textSelection(.enabled)
+                    Text(subtitle).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    Button { Task { await open(share: false) } } label: { Text("Open").frame(maxWidth: 220) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .accessibilityIdentifier("openFile")
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
             }
-            if let error {
-                Section { Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red) }
+            if let problem {
+                Section { ProblemRow(message: problem.message, technical: problem.technical) }
             }
             Section {
                 Button { Task { await downloadFlow.start([item], from: connection, model: model) } } label: {
@@ -40,15 +52,15 @@ struct FileDetailView: View {
                 }
                 .disabled(downloadFlow.isBusy)
                 .accessibilityIdentifier("downloadFile")
-                if let message = downloadFlow.message { Text(message).font(.caption).foregroundStyle(.secondary) }
-                if let problem = downloadFlow.problem { Text(problem).font(.caption).foregroundStyle(.orange) }
-                Button { Task { await open(share: false) } } label: { Label("Open", systemImage: "eye") }
-                    .accessibilityIdentifier("openFile")
-                Button { Task { await open(share: true) } } label: { Label("Share or Save…", systemImage: "square.and.arrow.up") }
+                if let message = downloadFlow.message { Text(message).font(.subheadline).foregroundStyle(.secondary) }
+                if let problem = downloadFlow.problem { StatusText(health: .attention, text: problem) }
+                Button { Task { await open(share: true) } } label: { Label("Share…", systemImage: "square.and.arrow.up") }
                     .accessibilityIdentifier("shareFile")
+                #if os(macOS)
                 if let shareURL {
                     ShareLink(item: shareURL) { Label("Share \(item.name)", systemImage: "square.and.arrow.up.on.square") }
                 }
+                #endif
             }
             Section {
                 Button { renameText = item.name; renaming = true } label: { Label("Rename", systemImage: "pencil") }
@@ -62,12 +74,23 @@ struct FileDetailView: View {
                 }
                 .accessibilityIdentifier("deleteFile")
             }
+            Section("Information") {
+                LabeledContent("Kind", value: FileIcon.kind(of: item))
+                LabeledContent("Where", value: ([connection.name] + item.path.components.dropLast()).joined(separator: " › "))
+                if let size = item.size { LabeledContent("Size", value: Format.bytes(size)) }
+                if let modified = item.modified { LabeledContent("Modified", value: modified.formatted(date: .abbreviated, time: .shortened)) }
+            }
         }
         .overlay { if let working { ProgressView(working).padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
         .navigationTitle(item.name)
         .downloadConfirmation(downloadFlow, model: model)
         .task { await loadCapabilities() }
         .filePreview($previewURL)
+        #if os(iOS)
+        .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } })) {
+            if let shareURL { ShareSheet(url: shareURL).presentationDetents([.medium, .large]) }
+        }
+        #endif
         .alert("Rename", isPresented: $renaming) {
             TextField("Name", text: $renameText)
                 .autocorrectionDisabled()
@@ -83,17 +106,17 @@ struct FileDetailView: View {
         .confirmationDialog("\(trash ? "Move" : "Delete") “\(item.name)”\(trash ? " to Trash" : "")?", isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button(trash ? "Move to Trash" : "Delete Permanently", role: .destructive) { Task { await delete() } }
         } message: {
-            Text(trash ? "The server keeps it in its managed Trash for 7 days." : "This server has no restorable Trash. The file will be permanently deleted.")
+            Text(trash ? "You can restore it from this location’s Trash for 7 days." : "\(connection.name) has no Trash. This can’t be undone.")
         }
         .sheet(isPresented: $moving) {
-            FolderPickerView(connection: connection, moving: item) { destination in
+            FolderPickerView(connection: connection, moving: [item]) { destination in
                 Task { await move(to: destination) }
             }
         }
     }
 
     private func report(_ error: any Error) {
-        self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        problem = (Friendly.message(error, place: connection.name), Friendly.technical(error))
     }
 
     private func withProvider<T>(_ label: String, _ body: (any StorageProvider) async throws -> T) async throws -> T {
@@ -107,16 +130,19 @@ struct FileDetailView: View {
     }
 
     private func loadCapabilities() async {
-        do { _ = try await withProvider("Connecting…") { _ in () } } catch { report(error) }
+        do {
+            // Opened from Recents: the size and date are looked up now.
+            let current = try await withProvider("Connecting…") { try await $0.item(at: item.path) }
+            if let current { item = current } else { throw FileCoreError.notFound(item.path) }
+        } catch { report(error) }
     }
 
     private func open(share: Bool) async {
         do {
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Previews/\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let destination = folder.appendingPathComponent(item.name)
+            let destination = try PreviewFile.location(for: item.name)
             try await withProvider("Downloading…") { try await $0.download(item.path, to: destination) { _ in } }
-            error = nil
+            problem = nil
+            model.noteOpened(connection, item.path, isFolder: false)
             if share { shareURL = destination } else { previewURL = destination }
         } catch {
             report(error)
@@ -129,7 +155,7 @@ struct FileDetailView: View {
             let target = try parent.appending(name.trimmingCharacters(in: .whitespaces))
             try await withProvider("Renaming…") { try await $0.move(item.path, to: target) }
             item.path = target
-            error = nil
+            problem = nil
         } catch {
             report(error)
         }

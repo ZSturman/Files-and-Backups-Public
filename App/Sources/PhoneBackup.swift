@@ -478,32 +478,17 @@ final class PhoneBackupController {
     }
 }
 
+/// Offered until this device has a backup.
 struct PhoneBackupRow: View {
-    @Environment(AppModel.self) private var model
-
     var body: some View {
-        let backup = model.phoneBackup!
-        HStack(spacing: 12) {
-            Image(systemName: "iphone.and.arrow.forward").font(.title2).foregroundStyle(.tint).frame(width: 32)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Back Up This \(UIDevice.current.model)").font(.headline)
-                if let destination = backup.destination, backup.isConfigured {
-                    let last = backup.manifest.lastBackup.map { "Last backup: \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "Not backed up yet"
-                    let missed = backup.manifest.unreadable ?? 0
-                    Text("\(backup.running ? (backup.status ?? "Backing up…") : last) → \(destination.name)"
-                         + (missed == 0 ? "" : " · \(missed) item\(missed == 1 ? "" : "s") couldn't be read"))
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text("Choose photos and folders to keep a copy on a location").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Spacer()
-            if backup.running { ProgressView() } else { Image(systemName: "chevron.right").foregroundStyle(.tertiary) }
+        RowLabel(symbol: UIConstants.phoneSymbol, title: "Back Up \(UIConstants.deviceName)") {
+            Text("Copy your photos and folders to one of your locations").font(.subheadline).foregroundStyle(.secondary)
         }
-        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
+/// What, where and when for this iPhone or iPad, on one short form.
 struct PhoneBackupView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -514,26 +499,13 @@ struct PhoneBackupView: View {
         @Bindable var controller = backup
         NavigationStack {
             Form {
-                Section {
-                    Picker("Back up to", selection: $controller.settings.destinationID) {
-                        Text("Choose a location").tag(UUID?.none)
-                        ForEach(model.connections) { Text($0.name).tag(Optional($0.id)) }
-                    }
-                    TextField("Name in the backup", text: $controller.settings.deviceName)
-                } footer: {
-                    Text("Copies go to Device Backups › \(backup.settings.deviceName) on that location, where you can browse and download them from any device.")
-                    if backup.destination?.kind == .localFolder {
-                        Text("This location is a folder you chose on this device. Unless it is on a separate USB drive, a copy there does not protect you if the device is lost or damaged.")
-                            .foregroundStyle(.orange)
-                    }
-                }
-                Section("What to back up") {
+                Section("1. What to Back Up") {
                     Toggle("Photos and Videos", isOn: $controller.settings.includePhotos)
                     ForEach(backup.settings.folders) { folder in
                         Label(folder.name, systemImage: "folder")
                     }
                     .onDelete { controller.settings.folders.remove(atOffsets: $0) }
-                    Button("Add Folder…", systemImage: "folder.badge.plus") { choosingFolder = true }
+                    Button("Add a Folder…", systemImage: "folder.badge.plus") { choosingFolder = true }
                     if ProcessInfo.processInfo.environment["FB_UITEST_PHONE_BACKUP_FIXTURE"] == "1" {
                         Button("Use Test Folder") { controller.useTestFixture(destination: model.connections.first?.id) }
                             .accessibilityIdentifier("phoneBackupUseTestFolder")
@@ -549,31 +521,69 @@ struct PhoneBackupView: View {
                     }
                 }
                 Section {
-                    Toggle("Back up when I open the app (once a day)", isOn: $controller.settings.automatic)
+                    if model.places.isEmpty {
+                        Text("Add a location in Files first, such as a shared drive or a server.").foregroundStyle(.secondary)
+                    } else {
+                        Picker("Location", selection: $controller.settings.destinationID) {
+                            Text("Choose").tag(UUID?.none)
+                            ForEach(model.places) { Text($0.name).tag(Optional($0.id)) }
+                        }
+                        .accessibilityIdentifier("phoneBackupDestination")
+                    }
+                } header: {
+                    Text("2. Where the Copies Go")
+                } footer: {
+                    if backup.destination?.kind == .localFolder {
+                        Text("This is a folder on this device. Unless it is on a separate USB drive, a copy there doesn’t help if the device is lost or broken.")
+                            .foregroundStyle(.orange)
+                    } else if let destination = backup.destination {
+                        Text("Kept as ordinary files in Device Backups › \(backup.settings.deviceName) on \(destination.name).")
+                    }
+                }
+                Section {
+                    Toggle("Once a day, when I open the app", isOn: $controller.settings.automatic)
+                } header: {
+                    Text("3. When")
+                } footer: {
+                    Text("Only new photos and changed files are sent. Deleting something on this \(UIDevice.current.model) never deletes the copy.")
+                }
+                Section {
                     if backup.running {
                         HStack { ProgressView(); Text(backup.status ?? "Backing up…") }
                         Button("Stop", role: .destructive) { backup.stop() }
                     } else {
-                        Button("Back Up Now") { backup.backUpNow() }.disabled(!backup.isConfigured)
+                        Button { backup.backUpNow() } label: { Text("Back Up Now").frame(maxWidth: .infinity) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!backup.isConfigured)
                             .accessibilityIdentifier("phoneBackupNow")
                         if let status = backup.status {
-                            Text(status).font(.footnote).foregroundStyle(.secondary).accessibilityIdentifier("phoneBackupStatus")
+                            Text(status).foregroundStyle(.secondary).accessibilityIdentifier("phoneBackupStatus")
                         }
                     }
                     if let problem = backup.problem {
-                        Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                        Label(problem, systemImage: Health.attention.symbol).foregroundStyle(.orange)
                             .accessibilityIdentifier("phoneBackupProblem")
                     }
-                    if let last = backup.manifest.lastBackup {
-                        LabeledContent("Last backup", value: last.formatted(date: .abbreviated, time: .shortened))
-                    }
-                    LabeledContent("Photos and videos copied", value: "\(backup.manifest.assets.count)")
                 } footer: {
-                    Text("Only new photos and new or changed files are sent; a changed file is kept as a new copy, and anything already on the location is not sent again. Deleting something on this \(UIDevice.current.model) never deletes it from the backup. \(TransfersView.backgroundNote) If the location’s Backups space is full, the backup stops and asks you to raise the limit rather than removing older photos.")
+                    Text(TransfersView.backgroundNote)
+                }
+                Section {
+                    DisclosureGroup("Details") {
+                        HStack {
+                            Text("Folder name")
+                            TextField("Name", text: $controller.settings.deviceName).multilineTextAlignment(.trailing)
+                        }
+                        if let last = backup.manifest.lastBackup {
+                            LabeledContent("Last backup", value: last.formatted(date: .abbreviated, time: .shortened))
+                        }
+                        LabeledContent("Photos and videos copied", value: "\(backup.manifest.assets.count)")
+                        Text("A changed file is saved next to the older copy. If the location’s backup space is full, the backup stops and says so; it never removes older photos.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
                 }
             }
             .formStyle(.grouped)
-            .navigationTitle("Phone Backup")
+            .navigationTitle("Back Up \(UIConstants.deviceName)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
@@ -583,6 +593,9 @@ struct PhoneBackupView: View {
                 if let bookmark = try? url.bookmarkData() {
                     controller.settings.folders.append(.init(name: url.lastPathComponent, bookmark: bookmark))
                 }
+            }
+            .onAppear {
+                if controller.settings.destinationID == nil, model.places.count == 1 { controller.settings.destinationID = model.places.first?.id }
             }
         }
     }

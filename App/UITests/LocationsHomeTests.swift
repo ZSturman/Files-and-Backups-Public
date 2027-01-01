@@ -1,12 +1,12 @@
 import XCTest
 
-/// The Locations home screen against a live Home Services server: add it,
-/// then check the card shows space used and the latest backup. Read-only on
+/// The Files home screen against a live Home Services server: add it,
+/// then check the card shows the free space. Read-only on
 /// the server. Skipped unless FB_HS_TEST_URL and FB_HS_TEST_TOKEN are given.
 final class LocationsHomeTests: XCTestCase {
     override func setUp() { startInPortraitOnPhone() }
 
-    func testLocationCardShowsUsageAndLastBackup() throws {
+    func testLocationCardShowsFreeSpace() throws {
         let env = ProcessInfo.processInfo.environment
         guard let url = env["FB_HS_TEST_URL"], let token = env["FB_HS_TEST_TOKEN"] else {
             throw XCTSkip("FB_HS_TEST_URL/FB_HS_TEST_TOKEN not provided")
@@ -24,11 +24,9 @@ final class LocationsHomeTests: XCTestCase {
         XCTAssertTrue(app.buttons["saveConnection"].waitForExistence(timeout: 10))
         app.buttons["saveConnection"].tap()
 
-        let used = app.staticTexts.containing(NSPredicate(format: "label CONTAINS ' used of '")).firstMatch
+        let used = app.staticTexts.containing(NSPredicate(format: "label CONTAINS ' free of '")).firstMatch
         XCTAssertTrue(used.waitForExistence(timeout: 40), "usage line on the location card")
-        let backup = app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH 'Last backup:'")).firstMatch
-        XCTAssertTrue(backup.waitForExistence(timeout: 40), "latest backup on the location card")
-        XCTAssertTrue(app.buttons["Add Files"].exists && app.buttons["Add Folder"].exists, "quick upload actions")
+        XCTAssertTrue(app.buttons["homeUpload"].exists, "upload without opening a folder first")
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "locations-home"
         attachment.lifetime = .keepAlways

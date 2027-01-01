@@ -56,7 +56,10 @@ usage: fbbackup-agent <command> [options]
   enable-job --id ID        Schedule a disabled job again.
   remove-job --id ID        Remove a job from the companion. The repository and
                             its snapshots are left untouched.
-  install-launchagent [--print]   Install the daily 02:00 + catch-up LaunchAgent.
+  access-check              Show whether each source folder can be read.
+  serve-requests            Carry out requests from the app (used by launchd).
+  install-launchagent [--print]   Install the schedule (daily times, and a
+                            check every 15 minutes) and the request LaunchAgent.
   uninstall-launchagent
 
 Environment: FILES_BACKUPS_HOME overrides the private state directory.
@@ -96,6 +99,65 @@ struct Arguments {
 }
 
 let launchAgentLabel = "com.zacharysturman.filesbackups.agent"
+let requestsAgentLabel = "com.zacharysturman.filesbackups.requests"
+
+/// Starts the helper when the app drops a request file. A job of its own, so
+/// browsing and restoring work while the nightly backup is running.
+func requestsAgentPlist(paths: AgentPaths, executable: String) -> String {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+      <key>Label</key><string>\(requestsAgentLabel)</string>
+      <key>AssociatedBundleIdentifiers</key><string>com.zacharysturman.filesbackups</string>
+      <key>ProgramArguments</key><array>
+        <string>\(xmlEscape(executable))</string>
+        <string>serve-requests</string>
+      </array>
+      <key>RunAtLoad</key><true/>
+      <key>WatchPaths</key><array>
+        <string>\(xmlEscape(paths.requestsDirectory.path))</string>
+      </array>
+      <key>ThrottleInterval</key><integer>1</integer>
+      <key>ProcessType</key><string>Standard</string>
+      <key>StandardOutPath</key><string>\(xmlEscape(paths.logsDirectory.appendingPathComponent("requests.out.log").path))</string>
+      <key>StandardErrorPath</key><string>\(xmlEscape(paths.logsDirectory.appendingPathComponent("requests.err.log").path))</string>
+    </dict></plist>
+
+    """
+}
+
+/// The tool lives in a small background app, so macOS can show a name and a
+/// reason when it asks for access to a folder. `bin/fbbackup-agent` links to it.
+func helperExecutable(_ paths: AgentPaths) -> String {
+    let bundled = paths.home.appendingPathComponent("Files & Backups Helper.app/Contents/MacOS/fbbackup-agent").path
+    return FileManager.default.isExecutableFile(atPath: bundled) ? bundled : paths.binDirectory.appendingPathComponent("fbbackup-agent").path
+}
+
+/// Writes the backup schedule and registers it again. Never called while the
+/// scheduled job is running: that would stop the backup.
+func registerSchedule(paths: AgentPaths) throws -> Int32 {
+    let executable = helperExecutable(paths)
+    let plist = launchAgentPlist(paths: paths, executable: executable, schedules: try paths.loadConfiguration().jobs.filter(\.enabled).map(\.schedule))
+    return try register(launchAgentLabel, plist: plist)
+}
+
+func register(_ label: String, plist: String) throws -> Int32 {
+    let agents = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/LaunchAgents")
+    try FileManager.default.createDirectory(at: agents, withIntermediateDirectories: true)
+    let destination = agents.appendingPathComponent("\(label).plist")
+    try plist.write(to: destination, atomically: true, encoding: .utf8)
+    let domain = "gui/\(getuid())"
+    _ = shell(["/bin/launchctl", "bootout", "\(domain)/\(label)"])
+    var code: Int32 = -1
+    // bootout finishes in the background; bootstrap fails until it has.
+    for _ in 0..<10 {
+        code = shell(["/bin/launchctl", "bootstrap", domain, destination.path])
+        if code == 0 { break }
+        usleep(500_000)
+    }
+    return code
+}
 
 func launchAgentPlist(paths: AgentPaths, executable: String, schedules: [DailySchedule]) -> String {
     let unique = Array(Set(schedules.isEmpty ? [.default] : schedules)).sorted { ($0.hour, $0.minute) < ($1.hour, $1.minute) }
@@ -116,6 +178,7 @@ func launchAgentPlist(paths: AgentPaths, executable: String, schedules: [DailySc
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
     <plist version="1.0"><dict>
       <key>Label</key><string>\(launchAgentLabel)</string>
+      <key>AssociatedBundleIdentifiers</key><string>com.zacharysturman.filesbackups</string>
       <key>ProgramArguments</key><array>
         <string>\(xmlEscape(executable))</string>
         <string>tick</string>
@@ -160,6 +223,7 @@ func describe(_ status: JobStatus, job: BackupJobConfiguration) -> String {
     } else {
         lines.append("  integrity check: not yet run (weekly, after a scheduled backup)")
     }
+    if let queued = status.queuedAt { lines.append("  queued: waiting for its turn since \(formatter.string(from: queued))") }
     if let message = status.message { lines.append("  note: \(message)") }
     return lines.joined(separator: "\n")
 }
@@ -272,7 +336,27 @@ func main() async -> Int32 {
             return 0
 
         case "tick":
+            runner.reloadConfiguration = { try? paths.loadConfiguration() }
             await runner.tick(systemEvent: SystemEvents.lastStartupOrWake())
+            return 0
+
+        case "access-check":
+            setlinebuf(stdout)
+            var readable = true
+            for job in configuration.jobs where job.enabled {
+                let ok = (try? FileManager.default.contentsOfDirectory(atPath: job.sourcePath)) != nil
+                readable = readable && ok
+                print("\(job.id): \(ok ? "readable" : "NOT READABLE")")
+            }
+            print("finished")
+            return readable ? 0 : 1
+
+        case "serve-requests":
+            let service = HelperRequestService(paths: paths)
+            service.storeRecoveryCopy = { try storeRecoveryCopy($0, id: $1) }
+            // No launchd change is needed: every 15 minutes the schedule pass
+            // reads the current times from the configuration.
+            await service.serve()
             return 0
 
         case "status":
@@ -443,7 +527,7 @@ func main() async -> Int32 {
 
         case "install-launchagent":
             let args = try Arguments(rest, valueOptions: [])
-            let executable = paths.binDirectory.appendingPathComponent("fbbackup-agent").path
+            let executable = helperExecutable(paths)
             guard FileManager.default.isExecutableFile(atPath: executable) else {
                 throw BackupError.invalidConfiguration("install the companion binary first (scripts/install-mac-agent.sh)")
             }
@@ -452,21 +536,19 @@ func main() async -> Int32 {
                 print(plist)
                 return 0
             }
-            let agents = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/LaunchAgents")
-            try FileManager.default.createDirectory(at: agents, withIntermediateDirectories: true)
-            let destination = agents.appendingPathComponent("\(launchAgentLabel).plist")
-            try plist.write(to: destination, atomically: true, encoding: .utf8)
-            let domain = "gui/\(getuid())"
-            _ = shell(["/bin/launchctl", "bootout", "\(domain)/\(launchAgentLabel)"])
-            let code = shell(["/bin/launchctl", "bootstrap", domain, destination.path])
-            print(code == 0 ? "Installed \(launchAgentLabel)." : "Wrote \(destination.path) but launchctl bootstrap returned \(code).")
-            return code
+            try paths.prepare()
+            try FileManager.default.createDirectory(at: paths.requestsDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let code = try registerSchedule(paths: paths)
+            let requests = try register(requestsAgentLabel, plist: requestsAgentPlist(paths: paths, executable: executable))
+            print(code == 0 && requests == 0 ? "Installed \(launchAgentLabel) and \(requestsAgentLabel)." : "launchctl bootstrap returned \(code) and \(requests).")
+            return code == 0 ? requests : code
 
         case "uninstall-launchagent":
-            let destination = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/LaunchAgents/\(launchAgentLabel).plist")
-            _ = shell(["/bin/launchctl", "bootout", "gui/\(getuid())/\(launchAgentLabel)"])
-            try? FileManager.default.removeItem(at: destination)
-            print("Removed \(launchAgentLabel).")
+            for label in [launchAgentLabel, requestsAgentLabel] {
+                _ = shell(["/bin/launchctl", "bootout", "gui/\(getuid())/\(label)"])
+                try? FileManager.default.removeItem(at: URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/LaunchAgents/\(label).plist"))
+            }
+            print("Removed \(launchAgentLabel) and \(requestsAgentLabel).")
             return 0
 
         case "help", "--help", "-h":

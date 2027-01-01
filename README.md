@@ -1,19 +1,19 @@
 # Files & Backups
 
-A free iPhone, iPad and Mac app for the files on your own drives: browse them, move files to and from them, and see
-whether your backups are current. It connects straight to storage you already have. There is no account, no
+A free iPhone, iPad and Mac app for the files on your own drives: browse them, move files to and from them, back up
+your folders and get files back. It connects straight to storage you already have. There is no account, no
 subscription and no cloud service in between.
 
-![Browsing a shared drive on a Mac](docs/screenshots/mac-browser.png)
+![Backups on a Mac](docs/screenshots/1.1/mac-backups.png)
 
 <p>
-  <img src="docs/screenshots/iphone-locations.png" width="190" alt="Locations on iPhone, with free space">
-  <img src="docs/screenshots/iphone-browser.png" width="190" alt="Folder on a shared drive">
-  <img src="docs/screenshots/iphone-transfers.png" width="190" alt="Finished downloads">
-  <img src="docs/screenshots/iphone-add-location.png" width="190" alt="Ways to add a location">
+  <img src="docs/screenshots/1.1/iphone-files.png" width="190" alt="A folder on iPhone">
+  <img src="docs/screenshots/1.1/iphone-backups.png" width="190" alt="Backups on iPhone">
+  <img src="docs/screenshots/1.1/iphone-restore.png" width="190" alt="Choosing files to restore from an earlier day">
+  <img src="docs/screenshots/1.1/iphone-transfers.png" width="190" alt="Finished downloads">
 </p>
 
-The screenshots show made-up files on a test server.
+The screenshots show made-up files and backups.
 
 ## Download
 
@@ -28,9 +28,9 @@ The screenshots show made-up files on a test server.
 
 ## Start in a minute
 
-1. Open the app and choose **Add a Location**.
-2. Pick **Folder or Disk on This Mac** (on iPhone and iPad, **Folder or USB Drive on This Device**). No server is needed.
-3. Choose **Test Connection**, then **Save**. Open the location to browse it, or use **Add Files**.
+1. Open the app. In **Files** choose **Add a Location**.
+2. Pick **Folder or USB Drive on This Device** (on a Mac, **Folder or Disk on This Mac**). No server is needed.
+3. Choose **Test Connection**, then **Save**. Open the location to browse it, or choose **+** to upload.
 
 ## What it connects to
 
@@ -50,11 +50,14 @@ The screenshots show made-up files on a test server.
 
 ## Backups
 
+**Backups** shows every backup in one place: when it last worked, when it runs next, and what to do if it did not.
+**Restore Files** brings back a file as it was on an earlier day, as a copy. **Storage & Protection** shows what has no second copy.
+
 - **iPhone and iPad:** **Back Up This iPhone** copies new photos, videos and folders you choose to a location when you
   open the app. It is a copy, not a full device backup: messages, app data and settings need iCloud Backup or a
   Finder backup.
-- **Mac:** the separate [backup companion](docs/MAC_COMPANION.md) makes encrypted, versioned backups on a schedule with
-  [restic](https://restic.net). The app shows their status.
+- **Mac:** choose **New Backup**, the folders, a place and a time. The separate [backup helper](docs/MAC_COMPANION.md), installed
+  once, makes encrypted, versioned backups with [restic](https://restic.net), also while the app is closed.
 
 Copying files to one disk is not a backup by itself. Keep a second copy on another disk or in another place.
 

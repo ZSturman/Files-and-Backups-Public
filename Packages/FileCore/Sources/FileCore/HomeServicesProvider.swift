@@ -720,6 +720,23 @@ public struct BackupProtectionGroup: Hashable, Sendable {
     public var retiredReason: String? = nil
     /// Which recovery repository holds it ("primary", "companion"), when reported.
     public var repository: String? = nil
+
+    public init(host: String, paths: [String], tags: [String], state: String, lastSuccess: Date?, snapshotCount: Int,
+                sourceID: String? = nil, snapshotID: String? = nil, contentsBytes: Int64? = nil, empty: Bool = false,
+                retiredReason: String? = nil, repository: String? = nil) {
+        self.host = host
+        self.paths = paths
+        self.tags = tags
+        self.state = state
+        self.lastSuccess = lastSuccess
+        self.snapshotCount = snapshotCount
+        self.sourceID = sourceID
+        self.snapshotID = snapshotID
+        self.contentsBytes = contentsBytes
+        self.empty = empty
+        self.retiredReason = retiredReason
+        self.repository = repository
+    }
 }
 
 extension HomeServicesProvider.APIError: LocalizedError {

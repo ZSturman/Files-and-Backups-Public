@@ -28,6 +28,9 @@ struct FilesBackupsApp: App {
         } else {
             _model = State(initialValue: AppModel())
         }
+        #if DEBUG
+        SampleFiles.installIfAsked(_model.wrappedValue)
+        #endif
     }
 
     /// UI tests use an in-memory sync store, or with `-FBUITestSyncService NAME`
@@ -54,6 +57,10 @@ struct FilesBackupsApp: App {
                 }
                 #endif
         }
+        #if os(macOS)
+        .defaultSize(width: 1040, height: 700)
+        .commands { NavigationCommands() }
+        #endif
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background: model.didEnterBackground()
@@ -66,60 +73,4 @@ struct FilesBackupsApp: App {
             }
         }
     }
-}
-
-struct RootView: View {
-    @Environment(AppModel.self) private var model
-    /// `-FBInitialTab backups` opens a specific tab (screenshots, support).
-    /// `-FBPairInvitation <link>` opens the pairing sheet (device setup and tests).
-    @State private var pairing: PairingLink? = {
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let index = arguments.firstIndex(of: "-FBPairInvitation"), index + 1 < arguments.count,
-              let url = URL(string: arguments[index + 1]) else { return nil }
-        return (AppModel.pairingInvitation(from: url) ?? (url.scheme == "homeservices" ? url.absoluteString : nil)).map(PairingLink.init(invitation:))
-    }()
-    @State private var tab: String = {
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let index = arguments.firstIndex(of: "-FBInitialTab"), index + 1 < arguments.count else { return "files" }
-        return arguments[index + 1]
-    }()
-
-    var body: some View {
-        @Bindable var model = model
-        TabView(selection: $tab) {
-            FilesTab()
-                .tabItem { Label("Locations", systemImage: "externaldrive") }
-                .tag("files")
-            TransfersView()
-                .tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down") }
-                .badge(model.jobs.filter { [.queued, .transferring, .verifying, .paused].contains($0.state) }.count)
-                .tag("transfers")
-            BackupsView()
-                .tabItem { Label("Backups", systemImage: "clock.arrow.circlepath") }
-                .tag("backups")
-            SettingsView()
-                .tabItem { Label("Settings", systemImage: "gearshape") }
-                .tag("settings")
-        }
-        .onOpenURL { url in
-            if let invitation = AppModel.pairingInvitation(from: url) {
-                tab = "files"
-                pairing = PairingLink(invitation: invitation)
-                return
-            }
-            guard url.scheme == "filesbackups", let host = url.host, ["files", "transfers", "backups"].contains(host) else { return }
-            tab = host
-        }
-        .sheet(item: $pairing) { link in PairFromLinkView(invitation: link.invitation) }
-        .alert("Files & Backups", isPresented: Binding(get: { model.lastError != nil }, set: { if !$0 { model.lastError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(model.lastError ?? "")
-        }
-    }
-}
-
-struct PairingLink: Identifiable {
-    let id = UUID()
-    let invitation: String
 }

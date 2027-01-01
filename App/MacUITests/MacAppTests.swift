@@ -16,29 +16,6 @@ final class MacAppTests: XCTestCase {
         add(attachment)
     }
 
-    /// XCUIElement.screenshot() fails ("Image creation failed") for a window on
-    /// any display but the main one, while whole-display screenshots work, so such
-    /// a window is cropped from its display's screenshot. XCUIScreen.screens and
-    /// NSScreen.screens both list the main display first and are matched in order.
-    private func windowImage(_ window: XCUIElement) -> NSImage {
-        let frame = window.frame
-        let displays = NSScreen.screens.map(\.frame)
-        let mainHeight = displays.first?.height ?? 0
-        // AppKit frames grow up from the main display's bottom edge; XCUI frames grow down from its top.
-        let flipped = displays.map { CGRect(x: $0.minX, y: mainHeight - $0.maxY, width: $0.width, height: $0.height) }
-        guard let index = flipped.firstIndex(where: { $0.contains(CGPoint(x: frame.midX, y: frame.midY)) }), index > 0,
-              index < XCUIScreen.screens.count,
-              let full = XCUIScreen.screens[index].screenshot().image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return window.screenshot().image
-        }
-        let display = flipped[index]
-        let scale = CGFloat(full.width) / display.width
-        let crop = CGRect(x: (frame.minX - display.minX) * scale, y: (frame.minY - display.minY) * scale,
-                          width: frame.width * scale, height: frame.height * scale)
-        guard let cropped = full.cropping(to: crop) else { return window.screenshot().image }
-        return NSImage(cgImage: cropped, size: frame.size)
-    }
-
     func testBackupsTabShowsCompanionProtection() {
         let app = XCUIApplication()
         app.launchArguments = ["-FBUITestIsolatedState", "YES", "-FBInitialTab", "backups"]
@@ -46,9 +23,8 @@ final class MacAppTests: XCTestCase {
         app.activate()
         XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 20), "app window")
         // macOS exposes SwiftUI Text as `value`.
-        let protected = app.staticTexts.matching(NSPredicate(format: "value BEGINSWITH 'Protected' OR value BEGINSWITH 'Overdue'")).firstMatch
-        XCTAssertTrue(protected.waitForExistence(timeout: 20), "companion status is readable from the sandboxed app")
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "value == 'This Mac — Documents'")).firstMatch.exists)
+        let backup = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'backup-'")).firstMatch
+        XCTAssertTrue(backup.waitForExistence(timeout: 20), "the helper's records are readable from the sandboxed app")
         capture(app, "mac-backups")
     }
 
@@ -157,23 +133,20 @@ final class MacAppTests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["pairConnected"].waitForExistence(timeout: 40), "connected")
         capture(app, "mac-pair-connected")
         app.buttons["Done"].firstMatch.click()
-        let backup = app.descendants(matching: .any).matching(NSPredicate(format: "value CONTAINS 'Last backup:' OR label CONTAINS 'Last backup:'")).firstMatch
-        XCTAssertTrue(backup.waitForExistence(timeout: 40), "the Pi shows its latest backup")
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "value CONTAINS ' free of ' OR label CONTAINS ' free of '")).firstMatch.waitForExistence(timeout: 40), "the location shows its space")
         capture(app, "mac-locations")
     }
 
     /// Read-only: the REAL Mac app's saved Pi pairing still connects and shows
-    /// space used and the latest backup.
+    /// space.
     func testThisMacsPairingWorks() {
         let app = XCUIApplication()
         app.launch()
         app.activate()
         XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 20), "app window")
         let any = app.descendants(matching: .any)
-        XCTAssertTrue(any.matching(NSPredicate(format: "value CONTAINS ' used of ' OR label CONTAINS ' used of '")).firstMatch.waitForExistence(timeout: 40),
+        XCTAssertTrue(any.matching(NSPredicate(format: "value CONTAINS ' free of ' OR label CONTAINS ' free of '")).firstMatch.waitForExistence(timeout: 40),
                       "a location shows space used")
-        XCTAssertTrue(any.matching(NSPredicate(format: "value CONTAINS 'Last backup:' OR label CONTAINS 'Last backup:'")).firstMatch.waitForExistence(timeout: 40),
-                      "the Pi shows its latest backup")
         capture(app, "mac-paired-app")
     }
 
@@ -316,7 +289,7 @@ final class MacAppTests: XCTestCase {
     }
 
     private func tab(_ app: XCUIApplication, _ name: String) -> XCUIElement {
-        app.radioButtons[name].exists ? app.radioButtons[name] : app.descendants(matching: .any)[name].firstMatch
+        app.staticTexts["tab-\(name)"].firstMatch
     }
 
     /// The location's "Use on My Other Devices" toggle in Settings (a switch
@@ -385,7 +358,7 @@ final class MacAppTests: XCTestCase {
         if isOn(toggle) { toggle.click() }
         sleep(2)
         XCTAssertFalse(isOn(toggle), "no longer shared")
-        tab(app, "Locations").click()
+        tab(app, "Files").click()
         let row = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", name)).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         row.rightClick()
